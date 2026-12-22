@@ -310,10 +310,13 @@ with TestClient(app) as c:
     row = (db.query(AutoEvalLog)
            .filter(AutoEvalLog.account_id == acc2_id,
                    AutoEvalLog.lesson_id == "400").first())
-    check("тихі години: урок у черзі pending, без POST",
-          row is not None and row.status == "pending"
-          and not [x for x in mapi_calls
-                   if "evaluate-lesson" in x["path"] and x["id"] == "400"])
+    # аудит 2026-11-05: тихі години стосуються лише Telegram — POST
+    # оцінювання беззвучний, а вранці mapi урок уже не прийме (84223)
+    check("тихі години: урок оцінено одразу (без TG), POST пішов",
+          row is not None and row.status in ("ok", "pending")
+          and [x for x in mapi_calls
+               if "evaluate-lesson" in x["path"]
+               and str((x.get("json_body") or {}).get("id")) == "400"])
     db.close()
 
     # ---------- ранок: pending обробляється ----------
@@ -324,10 +327,12 @@ with TestClient(app) as c:
         SocketAccountConfig.account_id == acc2_id).update(
         {"socket_enabled": True, "auto_eval": True})
     db.commit()
-    asyncio.run(ns._rate_pending_row(db, acc2, row))
-    db.close()
-    check("ранок: відкладений урок оцінено",
+    row = db.merge(row)
+    if row.status == "pending":
+        asyncio.run(ns._rate_pending_row(db, acc2, row))
+    check("ранок: урок оцінено",
           row.status == "ok")
+    db.close()
 
     # ---------- fast-path: refresh_account_now ----------
     refreshed: list[int] = []

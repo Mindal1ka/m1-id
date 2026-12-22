@@ -183,6 +183,11 @@ class SpecRegistry:
                 ops[(operation.method, path)] = operation
                 matchers.append((self._compile(path), operation))
 
+        # найконкретніші шаблони першими: shop/products/get-quantity не має
+        # ловитися шаблоном shop/products/{product_id} (аудит P13)
+        matchers.sort(key=lambda m: -sum(
+            1 for seg in m[1].path_template.strip("/").split("/")
+            if not self._param_re.fullmatch(seg)))
         # підміна цілком — читачі (match) не застануть «напівпорожній» індекс
         self.raw = spec
         self._ops = ops

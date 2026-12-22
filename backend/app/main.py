@@ -66,6 +66,19 @@ async def lifespan(app: FastAPI):
     from app.services.links import init_links_db
     init_links_db()
 
+    # файли M1 Provider → «Файли» нотаток (разово, з маркером) + прибирання
+    # прострочених квитків/тимчасових файлів MCP-завантажень
+    try:
+        from app.services import m1_files_bridge
+        await m1_files_bridge.startup_migrate()
+    except Exception as exc:  # fail-soft: міграція не має валити старт
+        _log.warning("m1 files migrate: %r", exc)
+    try:
+        from app.routers import uploads as _uploads
+        await asyncio.to_thread(_uploads.cleanup_expired)
+    except Exception as exc:
+        _log.warning("uploads cleanup: %r", exc)
+
     registry = SpecRegistry()
     # m1-id/openapi.json — кореневий снапшот як fallback
     root_snapshot = Path(__file__).resolve().parents[2] / "openapi.json"
@@ -187,6 +200,10 @@ async def access_log_middleware(request: Request, call_next):
     response = await call_next(request)
     dt_ms = (time.perf_counter() - t0) * 1000
     path = request.url.path
+    if path.startswith("/mcp/"):
+        path = "/mcp/***"  # ключ MCP живе в URL — у лог не пишемо
+    elif path.startswith("/api/uploads/t/"):
+        path = "/api/uploads/t/***"  # секрет квитка живе в URL — у лог не пишемо
     if not path.startswith("/api/health"):  # health пінгується часто
         _log.info("%s %s -> %s (%.0f ms)",
                   request.method, path, response.status_code, dt_ms)
@@ -261,6 +278,17 @@ def create_app() -> FastAPI:
     from app.routers import links as links_router
     app.include_router(links_router.public_router)
     app.include_router(links_router.router)
+
+    # MCP-сервер: /mcp/<ключ> (транспорт) + /api/mcp (налаштування власника)
+    from app.mcp import load_tools
+    from app.mcp.server import router as mcp_router
+    from app.routers import mcp_settings as mcp_settings_router
+    load_tools()
+    app.include_router(mcp_router)
+    app.include_router(mcp_settings_router.router)
+    # квитки завантаження файлів (MCP-агент вантажить кодом: curl/python)
+    from app.routers import uploads as uploads_router
+    app.include_router(uploads_router.router)
     return app
 
 

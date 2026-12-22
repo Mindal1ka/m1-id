@@ -21,7 +21,6 @@ import ipaddress
 import json
 import logging
 import random
-import secrets
 import socket
 import string
 import threading
@@ -112,7 +111,8 @@ def init_links_db() -> None:
 class M1Link(LinkBase):
     """Коротке посилання /api/v1/files/<slug>.
 
-    kind: "url" (redirect на target_url) | "file" (redirect або галерея).
+    kind: "url" (redirect на target_url) | "file" (redirect або галерея)
+    | "note" (сторінка зі знімком нотатки; target_url = «note:<id знімка>»).
     media_json: маніфест [{name, ext}] — заповнюється при здачі,
     коли всі файли підтримувані й увімкнено «відкривати в браузері».
     """
@@ -136,6 +136,106 @@ class M1Link(LinkBase):
     created_at = Column(DateTime, default=utcnow)
 
 
+# ------------------------------------------------- kind "note": знімок нотатки
+# Посилання kind="note" показує вчителю ЗНІМОК нотатки на момент здачі
+# (не живу нотатку). Сам знімок лежить в окремій таблиці, а в
+# M1Link.target_url — внутрішнє посилання на нього «note:<id знімка>».
+# Так історія версій (m1_link_versions копіює kind/target_url) і
+# «Повернути версію» працюють без жодних змін у submission_edit:
+# відновлена версія просто знову вказує на свій знімок.
+
+NOTE_TARGET_PREFIX = "note:"
+
+
+class NoteSnapshot(LinkBase):
+    """Знімок нотатки, зданої як ДЗ через M1 Provider.
+
+    body_md — Markdown на момент здачі (чужі/невідомі file:<token> уже
+    вилучені); body_html — безпечний HTML (m1_pages.markdown_to_safe_html);
+    attachments_json — [{token, name, url, size, content_type}] — лише файли
+    власника нотатки (NoteFile), url — пряме fs-посилання itstep."""
+
+    __tablename__ = "m1_note_snapshots"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    slug = Column(String(16), index=True, nullable=False)
+    user_id = Column(Integer, index=True, default=0)
+    note_id = Column(Integer, index=True, default=0)
+    title = Column(String(255), default="")
+    body_md = Column(Text, default="")
+    body_html = Column(Text, default="")
+    attachments_json = Column(Text, default="[]")
+    note_updated_at = Column(String(40), default="")
+    size = Column(Integer, default=0)
+    created_at = Column(DateTime, default=utcnow)
+
+
+def note_target(snapshot_id: int) -> str:
+    return f"{NOTE_TARGET_PREFIX}{int(snapshot_id)}"
+
+
+def note_snapshot_id(target_url: str | None) -> int | None:
+    """«note:<id>» → id знімка (інакше None)."""
+    t = (target_url or "").strip()
+    if not t.startswith(NOTE_TARGET_PREFIX):
+        return None
+    tail = t[len(NOTE_TARGET_PREFIX):]
+    return int(tail) if tail.isascii() and tail.isdigit() else None
+
+
+_note_schema_ready = False
+
+
+def ensure_note_schema() -> None:
+    """Таблиця знімків (checkfirst) — на випадок виклику до init_links_db()."""
+    global _note_schema_ready
+    if not _note_schema_ready:
+        NoteSnapshot.__table__.create(get_engine(), checkfirst=True)
+        _note_schema_ready = True
+
+
+def load_note_snapshot(row: "M1Link") -> NoteSnapshot | None:
+    """Поточний знімок посилання kind=note (того самого slug і власника)."""
+    sid = note_snapshot_id(row.target_url)
+    if sid is None:
+        return None
+    ensure_note_schema()
+    db = new_session()
+    try:
+        snap = db.get(NoteSnapshot, sid)
+        if snap is None or snap.slug != row.slug \
+                or int(snap.user_id or 0) != int(row.user_id or 0):
+            return None
+        return snap
+    finally:
+        db.close()
+
+
+def note_attachments(snap: NoteSnapshot | None) -> list[dict]:
+    try:
+        items = json.loads(snap.attachments_json or "[]") if snap else []
+    except ValueError:
+        items = []
+    return [a for a in items if isinstance(a, dict)]
+
+
+def note_info(row: "M1Link") -> dict | None:
+    """Короткі дані знімка для link_view (фронт / MCP)."""
+    snap = load_note_snapshot(row)
+    if snap is None:
+        return None
+    return {
+        "snapshot_id": snap.id,
+        "note_id": snap.note_id,
+        "title": snap.title,
+        "size": snap.size or 0,
+        "attachments": len(note_attachments(snap)),
+        "note_updated_at": snap.note_updated_at or None,
+        "snapshot_at": utc_to_kyiv(snap.created_at).isoformat()
+        if snap.created_at else None,
+    }
+
+
 # ---------------------------------------------------------------- slug / URL
 
 def _random_slug() -> str:
@@ -149,6 +249,14 @@ def public_base_url() -> str:
     що виглядає як його власний files-патерн) — це стосується лише
     шляху; відкриття веде на наш бекенд."""
     return f"https://{get_settings().domain.lower().strip()}"
+
+
+def api_base_url() -> str:
+    """Хост API — mapi.<domain>. Для посилань, які викликає КОД (квитки
+    аплоаду тощо): <domain> обслуговує фронт, і POST туди повертає 200 з
+    HTML сторінки сайту замість JSON — агент не розуміє, що сталося.
+    На <domain> лишаються тільки короткі посилання /api/v1/files/<slug>."""
+    return f"https://mapi.{get_settings().domain.lower().strip()}"
 
 
 def create_link(*, user_id: int = 0, account_id: int = 0,
@@ -204,6 +312,69 @@ def deactivate_homework(user_id: int, homework_id: int) -> int:
         db.close()
 
 
+async def _file_token_resp(account):
+    """GET /user/file-token з ланцюжком 401 → refresh → повтор (як у
+    офіційному інтерсепторі). Новий токен зберігається в акаунт і
+    комітиться через його ж сесію. → httpx.Response."""
+    from sqlalchemy.orm import object_session
+
+    from app.core.security import decrypt_secret
+    from app.services import mystat_client as ms
+
+    token = decrypt_secret(account.access_token_enc)
+    language = account.language or "uk"
+    uid = account.id_user_storage or None
+    path = f"/v1/mystat/{account.branch_alias}/user/file-token"
+    r = await ms.request_async("GET", path, token=token, language=language,
+                               user_id=uid)
+    if r.status_code == 401:
+        new_tok = await ms.refresh_once(token, language, user_id=uid)
+        if new_tok:
+            ms.set_account_token(account, new_tok)
+            sess = object_session(account)
+            if sess is not None:
+                sess.commit()
+            r = await ms.request_async("GET", path, token=new_tok,
+                                       language=language, user_id=uid)
+    return r
+
+
+async def fs_file_info(account, link: str) -> dict | None:
+    """Метадані файлу fs itstep так, як їх бере офіційний клієнт
+    (main getFileInfo): GET {token.url}/info/{останній сегмент} з fs-токеном
+    → {client_name, ext, type, ...}. Best-effort: будь-яка помилка → None."""
+    import httpx
+    from urllib.parse import urlparse
+
+    from app.services import mystat_client as ms
+
+    try:
+        pu = urlparse(link)
+        host = (pu.hostname or "").lower()
+        key = pu.path.rstrip("/").rsplit("/", 1)[-1]
+        if not key or not (host == "itstep.org" or host.endswith(".itstep.org")):
+            return None
+        r = await _file_token_resp(account)
+        ft = r.json() if r.status_code == 200 else None
+        if not isinstance(ft, dict) or not ft.get("url") or not ft.get("token"):
+            return None
+        furl = str(ft["url"]).rstrip("/")
+        async with httpx.AsyncClient(transport=ms._async_transport,
+                                     timeout=httpx.Timeout(10.0, connect=5.0)) as fx:
+            res = await fx.get(f"{furl}/info/{key}",
+                               headers={"Authorization": f"Bearer {ft['token']}",
+                                        "X-Language": account.language or "uk"})
+        if res.status_code != 200:
+            return None
+        info = res.json()
+        if isinstance(info, dict) and isinstance(info.get("data"), dict):
+            info = info["data"]
+        return info if isinstance(info, dict) else None
+    except Exception:
+        _log.debug("fs info failed for %s", link, exc_info=True)
+        return None
+
+
 async def upload_fs_file(account, filename: str, data: bytes,
                          content_type: str | None) -> str:
     """Завантажити файл у fs itstep (той самий контракт, що при здачі:
@@ -216,39 +387,50 @@ async def upload_fs_file(account, filename: str, data: bytes,
     from app.core.security import decrypt_secret
     from app.services import mystat_client as ms
 
-    token = decrypt_secret(account.access_token_enc)
-    alias = account.branch_alias
     language = account.language or "uk"
-    uid = account.id_user_storage or None
 
-    r = await ms.request_async(
-        "GET", f"/v1/mystat/{alias}/user/file-token",
-        token=token, language=language, user_id=uid)
-    if r.status_code != 200:
-        raise ApiError(502, "mystat_unavailable", "__all__",
-                       f"file_token_status_{r.status_code}")
-    try:
-        ft = r.json()
-    except Exception:
-        ft = None
-    if not isinstance(ft, dict):
-        ft = {}
-    furl = ft.get("url") or ""
-    hwdir = (ft.get("directories") or {}).get("homeworkDirId") or ""
-    ftoken = ft.get("token") or ""
-    if not furl or not hwdir or not ftoken:
-        raise ApiError(502, "mystat_unavailable", "__all__",
-                       "file_service_unconfigured")
+    async def _ft() -> tuple[str, str, str]:
+        try:
+            r = await _file_token_resp(account)
+        except ms.MystatError as exc:
+            raise ApiError(502, "mystat_unavailable", "__all__",
+                           "mystat_temporarily_unreachable_during_refresh") from exc
+        if r.status_code == 401:
+            raise ApiError(401, "account_needs_relogin", "__all__",
+                           "mystat_session_rejected_re_enter_credentials")
+        if r.status_code != 200:
+            raise ApiError(502, "mystat_unavailable", "__all__",
+                           f"file_token_status_{r.status_code}")
+        try:
+            ft = r.json()
+        except Exception:
+            ft = None
+        if not isinstance(ft, dict):
+            ft = {}
+        furl = ft.get("url") or ""
+        hwdir = (ft.get("directories") or {}).get("homeworkDirId") or ""
+        ftoken = ft.get("token") or ""
+        if not furl or not hwdir or not ftoken:
+            raise ApiError(502, "mystat_unavailable", "__all__",
+                           "file_service_unconfigured")
+        return furl, hwdir, ftoken
+
     up_timeout = httpx.Timeout(120.0, connect=15.0)
-    async with httpx.AsyncClient(transport=ms._async_transport,
-                                 timeout=up_timeout) as fx:
-        up = await fx.post(
-            furl,
-            files=[("files[]", (filename, data,
-                                content_type or "application/octet-stream"))],
-            data={"directory": hwdir},
-            headers={"Authorization": f"Bearer {ftoken}",
-                     "X-Language": language})
+
+    async def _post(furl: str, hwdir: str, ftoken: str):
+        async with httpx.AsyncClient(transport=ms._async_transport,
+                                     timeout=up_timeout) as fx:
+            return await fx.post(
+                furl,
+                files=[("files[]", (filename, data,
+                                    content_type or "application/octet-stream"))],
+                data={"directory": hwdir},
+                headers={"Authorization": f"Bearer {ftoken}",
+                         "X-Language": language})
+
+    up = await _post(*await _ft())
+    if up.status_code == 401:  # fs-токен прострочився → свіжий і ще раз
+        up = await _post(*await _ft())
     if up.status_code not in (200, 201):
         raise ApiError(502, "mystat_unavailable", "__all__",
                        f"file_upload_status_{up.status_code}")
@@ -282,13 +464,8 @@ async def delete_fs_file(account, link: str) -> bool:
         key = pu.path.rstrip("/").rsplit("/", 1)[-1]
         if not key or not (host == "itstep.org" or host.endswith(".itstep.org")):
             return False
-        token = decrypt_secret(account.access_token_enc)
-        alias = account.branch_alias
         language = account.language or "uk"
-        r = await ms.request_async(
-            "GET", f"/v1/mystat/{alias}/user/file-token",
-            token=token, language=language,
-            user_id=account.id_user_storage or None)
+        r = await _file_token_resp(account)
         ft = r.json() if r.status_code == 200 else None
         if not isinstance(ft, dict) or not ft.get("url") or not ft.get("token"):
             return False
@@ -324,11 +501,16 @@ def link_view(row: M1Link) -> dict:
         media = json.loads(row.media_json) if row.media_json else None
     except Exception:
         media = None
+    is_note = row.kind == "note"
+    if is_note:
+        media = None
     return {
         "slug": row.slug,
         "url": public_url(row),
         "kind": row.kind,
-        "target_url": row.target_url,
+        # kind=note: внутрішнє «note:<id>» назовні не віддаємо (це не URL)
+        "target_url": "" if is_note else row.target_url,
+        "note": note_info(row) if is_note else None,
         "homework_id": row.homework_id,
         "hw_title": row.hw_title,
         "hw_subject": row.hw_subject,
@@ -778,254 +960,102 @@ async def _send_notify(row: M1Link) -> None:
 
 # ---------------------------------------------------------------- сторінки
 
-_ERR_PAGE = """<!doctype html><html lang="uk"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>M1 ID</title><style>
-body{margin:0;min-height:100vh;display:grid;place-items:center;
-background:#0B0E14;color:#8b93a7;font:14px/1.5 Inter,system-ui,sans-serif}
-.c{text-align:center;padding:32px}.ico{font-size:40px;margin-bottom:10px}
-b{color:#e7eaf3;font-size:16px}</style></head><body><div class="c">
-<div class="ico">{icon}</div><b>{title}</b><p>{msg}</p></div></body></html>"""
+# ------------------------------------------------- сторінки для вчителів
+# Увесь HTML/CSS/JS публічних сторінок живе в app.services.m1_pages
+# (спільний layout, світла/темна тема, CSP з nonce). Тут — лише тонкі
+# обгортки, щоб логіка відкриття не залежала від розмітки.
+
+def _link_ctx(row: M1Link | None) -> dict | None:
+    """Контекст ДЗ для картки на сторінці (ключі — див. m1_pages)."""
+    if row is None:
+        return None
+    return {"subject": row.hw_subject or "", "title": row.hw_title or "",
+            "due": row.hw_due or "",
+            "kind": "gallery" if row.media_json else (row.kind or "")}
 
 
 def _err_page(title: str, msg: str, icon: str = "😕",
-              status: int = 502) -> HTMLResponse:
-    """Сторінка помилки; HTTP-статус задається ЯВНО (не з тексту)."""
-    page = (_ERR_PAGE.replace("{icon}", icon)
-            .replace("{title}", title).replace("{msg}", msg))
-    return HTMLResponse(page, status_code=status,
-                        headers={"X-Content-Type-Options": "nosniff"})
-
-
-_GALLERY_CSS = """
-:root{--bg:#0D1017;--panel:#151923;--border:rgba(255,255,255,.07);
---text:#E8EAF0;--dim:#9AA1B2;--accent:#5B7CFA;--radius:16px}
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--text);
-font:14px/1.5 Inter,system-ui,-apple-system,sans-serif;
-display:flex;flex-direction:column;overflow:hidden}
-header{display:flex;align-items:center;gap:12px;padding:10px 16px;
-background:var(--bg);border-bottom:1px solid var(--border);flex-shrink:0}
-.hd{min-width:0;flex:1}
-.brand{display:block;color:var(--dim);font-size:11px;font-weight:600;
-letter-spacing:.06em;text-transform:uppercase;margin-bottom:2px}
-.hd>b{display:block;font-size:15px;font-weight:600;white-space:nowrap;
-overflow:hidden;text-overflow:ellipsis}
-.hd small{color:var(--dim);font-size:12px}
-.dl{display:inline-flex;align-items:center;gap:7px;padding:9px 16px;
-border:none;border-radius:11px;background:var(--accent);
-color:#fff;font:inherit;font-weight:600;font-size:13px;cursor:pointer;
-text-decoration:none;flex-shrink:0;transition:filter .12s}
-.dl:hover{filter:brightness(1.12)}
-.dl:active{filter:brightness(.92)}
-.bk{display:inline-flex;align-items:center;justify-content:center;width:38px;
-height:38px;border:none;border-radius:11px;background:var(--panel);
-color:var(--text);font:inherit;font-size:18px;cursor:pointer;flex-shrink:0;
-transition:background .12s}
-.bk:hover{background:#1C2130}
-
-/* каркас: viewer займає весь вільний простір, панель знизу — фіксована */
-main{flex:1;display:flex;flex-direction:column;min-height:0}
-.viewer{flex:1;min-height:0;display:flex;align-items:center;
-justify-content:center;position:relative;padding:14px}
-.stage{position:relative;flex:1;min-width:0;height:100%;display:flex;
-align-items:center;justify-content:center;overflow:hidden;
-border-radius:var(--radius);background:var(--panel)}
-.stage::after{content:"";position:absolute;inset:0;margin:auto;width:28px;
-height:28px;border-radius:50%;border:3px solid rgba(91,124,250,.2);
-border-top-color:var(--accent);animation:spin .8s linear infinite;
-opacity:0;transition:opacity .15s;pointer-events:none}
-.stage.load::after{opacity:1}
-@keyframes spin{to{transform:rotate(360deg)}}
-.stage img,.stage video{display:block;max-width:100%;max-height:100%;
-width:auto;height:auto;object-fit:contain;user-select:none;-webkit-user-drag:none;
-transform-origin:center;transition:transform .12s ease-out,opacity .2s;
-will-change:transform;border-radius:var(--radius)}
-.stage.load img,.stage.load video{opacity:0}
-video{width:min(90vw,960px)}
-.nav{display:flex;gap:8px;flex-shrink:0}
-.nav button{width:40px;height:40px;border-radius:50%;
-border:none;background:var(--panel);backdrop-filter:blur(6px);
-color:var(--text);font-size:17px;cursor:pointer;
-display:grid;place-items:center;transition:background .12s}
-.nav button:hover{background:#1D2330}
-.nav button:disabled{opacity:.22;cursor:default}
-
-/* нижня панель: жорстко приклеєна до низу */
-.bar{flex-shrink:0;margin-top:auto;display:flex;flex-direction:column;
-gap:2px;background:var(--bg);border-top:1px solid var(--border);
-padding:6px 12px calc(8px + env(safe-area-inset-bottom))}
-.brow{display:flex;align-items:center;justify-content:space-between;gap:10px}
-.cnt{color:var(--dim);font-size:12px;padding:4px 2px;
-font-variant-numeric:tabular-nums;flex-shrink:0}
-.tools{display:flex;gap:8px}
-.tools button{width:42px;height:36px;border:none;border-radius:11px;
-background:var(--panel);color:var(--text);font:inherit;font-size:15px;
-cursor:pointer;transition:background .12s}
-.tools button:hover{background:#1D2330}
-.tools button.on{color:var(--accent);background:#1A2033}
-.strip{display:flex;gap:8px;padding:8px 2px 4px;overflow-x:auto;
-justify-content:flex-start;scrollbar-width:thin;
-scrollbar-color:#2A3142 transparent}
-.strip::-webkit-scrollbar{height:6px}
-.strip::-webkit-scrollbar-thumb{background:#2A3142;border-radius:3px}
-.strip img,.strip .vth{width:64px;height:48px;object-fit:cover;
-border-radius:9px;border:2px solid transparent;cursor:pointer;
-opacity:.5;transition:opacity .12s,border-color .12s;background:#000;
-flex-shrink:0}
-.strip .vth{display:grid;place-items:center;font-size:18px}
-.strip .act{border-color:var(--accent);opacity:1}
-
-@media(max-width:640px){
-  header{padding:8px 10px;gap:8px}
-  .dl{padding:8px 12px;font-size:12px}
-  .bk{width:34px;height:34px}
-  .nav button{width:36px;height:36px}
-  .viewer{padding:10px}
-  .tools button{width:38px;height:34px}
-  .strip img,.strip .vth{width:54px;height:40px}
-}
-"""
-
-_GALLERY_JS = """
-const stage=document.getElementById('stage');
-const cnt=document.getElementById('cnt');
-const strip=document.getElementById('strip');
-const items=window.M1_MEDIA;
-const BASE=window.M1_BASE;
-let media=document.getElementById('media');
-let cur=0,scale=1,rot=0,px=0,py=0;
-
-function apply(){media.style.transform=
-`translate(${px}px,${py}px) scale(${scale}) rotate(${rot}deg)`;}
-function reset(){scale=1;rot=0;px=0;py=0;apply();}
-function show(i){
-  cur=Math.max(0,Math.min(items.length-1,i));
-  const it=items[cur];
-  if(it===lastShown&&media.src.endsWith('/media/'+cur))return void sync();
-  lastShown=it;
-  reset();
-  if(it.ext==='mp4'||it.ext==='webm'){
-    media.outerHTML=`<video id="media" src="${BASE}/media/${cur}" controls autoplay playsinline></video>`;
-  }else{
-    media.outerHTML=`<img id="media" src="${BASE}/media/${cur}" alt="">`;
-  }
-  media=document.getElementById('media');
-  media.addEventListener('load',()=>stage.classList.remove('load'));
-  media.addEventListener('error',()=>stage.classList.remove('load'));
-  if(it.ext!=='mp4'&&it.ext!=='webm'&&!media.complete)stage.classList.add('load');
-  bindPan();
-  sync();
-}
-let lastShown=null;
-function sync(){
-  cnt.textContent=(cur+1)+' / '+items.length;
-  [...strip.children].forEach((el,j)=>el.classList.toggle('act',j===cur));
-  const act=strip.children[cur];if(act)act.scrollIntoView({block:'nearest',inline:'nearest'});
-  document.getElementById('prev').disabled=cur===0;
-  document.getElementById('next').disabled=cur===items.length-1;
-}
-function bindPan(){
-  let drag=null;
-  media.addEventListener('dblclick',()=>{if(scale>1)reset();else{scale=2.4;apply();}});
-  media.addEventListener('pointerdown',e=>{if(scale<=1)return;drag={x:e.clientX-px,y:e.clientY-py};media.setPointerCapture(e.pointerId);});
-  media.addEventListener('pointermove',e=>{if(!drag)return;px=e.clientX-drag.x;py=e.clientY-drag.y;apply();});
-  media.addEventListener('pointerup',()=>drag=null);
-  media.addEventListener('wheel',e=>{e.preventDefault();scale=Math.min(8,Math.max(1,scale*(e.deltaY<0?1.15:0.87)));if(scale===1)reset();else apply();},{passive:false});
-}
-document.getElementById('prev').onclick=()=>show(cur-1);
-document.getElementById('next').onclick=()=>show(cur+1);
-document.getElementById('zin').onclick=()=>{scale=Math.min(8,scale*1.3);apply();};
-document.getElementById('zout').onclick=()=>{scale=Math.max(1,scale/1.3);if(scale<=1)reset();else apply();};
-document.getElementById('rot').onclick=()=>{rot=(rot+90)%360;apply();
-  document.getElementById('rot').classList.toggle('on',rot!==0);};
-document.getElementById('rst').onclick=reset;
-stage.addEventListener('touchstart',e=>{if(e.touches.length===2){const d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);pinch={d,s:scale};}else pinch=null;},{passive:true});
-let pinch=null;
-stage.addEventListener('touchmove',e=>{if(pinch&&e.touches.length===2){const d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);scale=Math.min(8,Math.max(1,pinch.s*d/pinch.d));apply();}},{passive:true});
-// свайп між фото (тільки без зуму)
-let sx=null,sy=null;
-stage.addEventListener('touchstart',e=>{if(e.touches.length===1){sx=e.touches[0].clientX;sy=e.touches[0].clientY;}},{passive:true});
-stage.addEventListener('touchend',e=>{
-  if(sx===null||scale>1)return;
-  const dx=e.changedTouches[0].clientX-sx,dy=e.changedTouches[0].clientY-sy;
-  if(Math.abs(dx)>50&&Math.abs(dx)>Math.abs(dy)*1.5)show(cur+(dx<0?1:-1));
-  sx=null;},{passive:true});
-addEventListener('keydown',e=>{
-  if(e.key==='ArrowLeft')show(cur-1);
-  if(e.key==='ArrowRight')show(cur+1);
-  if(e.key==='0')reset();});
-items.forEach((it,i)=>{
-  const el=document.createElement(it.ext==='mp4'||it.ext==='webm'?'div':'img');
-  if(el.tagName==='DIV'){el.className='vth';el.textContent='▶';}
-  else el.src=`${BASE}/media/${i}`;
-  el.title=it.name;el.onclick=()=>show(i);strip.appendChild(el);});
-show(0);
-"""
+              status: int = 502, ctx: dict | None = None) -> HTMLResponse:
+    """Сторінка помилки; HTTP-статус задається ЯВНО (не з тексту).
+    title/msg екрануються в m1_pages.error_page."""
+    from app.services import m1_pages
+    return m1_pages.error_page(title, msg, icon_name=icon, status=status, ctx=ctx)
 
 
 def _json_for_script(obj) -> str:
     """JSON, безпечний для вбудови в <script>: екранує <, >, & та U+2028/9."""
     return (json.dumps(obj)
-            .replace("<", "\\u003c").replace(">", "\\u003e")
-            .replace("&", "\\u0026")
-            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+            .replace("<", "\u003c").replace(">", "\u003e")
+            .replace("&", "\u0026")
+            .replace("\u2028", "\u2028").replace("\u2029", "\u2029"))
 
 
 def _gallery_page(row: M1Link) -> HTMLResponse:
-    _h = _html
-    nonce = secrets.token_urlsafe(16)
-
+    from app.services import m1_pages
     media = json.loads(row.media_json)
-    items = [{"name": m["name"], "ext": m["ext"]} for m in media]
-    title = _h.escape(row.hw_title or "Розв'язок")
-    subj = _h.escape(row.hw_subject or "")
-    body = f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title} — M1 ID</title>
-<style>{_GALLERY_CSS}</style></head><body>
-<header>
-  <button class="bk" id="bk" title="Повернутися"
-    aria-label="Повернутися" style="display:none">←</button>
-  <div class="hd"><span class="brand">M1 Provider</span><b>{title}</b><small>{subj}</small></div>
-  <a class="dl" href="/api/v1/files/{row.slug}/download" download>Скачати</a>
-</header>
-<main>
-  <div class="viewer">
-    <div class="nav"><button id="prev" aria-label="Назад">‹</button></div>
-    <div class="stage" id="stage">
-      <img id="media" src="" alt="">
-    </div>
-    <div class="nav"><button id="next" aria-label="Далі">›</button></div>
-  </div>
-  <div class="bar">
-    <div class="brow">
-      <div class="cnt" id="cnt"></div>
-      <div class="tools">
-        <button id="zin" title="Збільшити">＋</button><button id="zout" title="Зменшити">－</button>
-        <button id="rot" title="Повернути">⟳</button><button id="rst" title="Скинути">⤢</button>
-      </div>
-    </div>
-    <div class="strip" id="strip"></div>
-  </div>
-</main>
-<script nonce="{nonce}">window.M1_MEDIA={_json_for_script(items)};window.M1_BASE=window.location.pathname;
-document.getElementById('bk').onclick=function(){{history.back();}};
-if (history.length > 1 || document.referrer)
-  document.getElementById('bk').style.display='';</script>
-<script nonce="{nonce}">{_GALLERY_JS}</script></body></html>"""
-    csp = ("default-src 'none'; script-src 'nonce-" + nonce + "'; "
-           "style-src 'unsafe-inline'; img-src 'self' data:; "
-           "media-src 'self'; connect-src 'self'; base-uri 'none'; "
-           "form-action 'none'; frame-ancestors 'none'")
-    return HTMLResponse(body, headers={
-        "Content-Security-Policy": csp,
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "no-referrer"})
+    items = [{"name": m.get("name") or "", "ext": m.get("ext") or "",
+              "zip": m.get("zip") or ""} for m in media]
+    return m1_pages.gallery_page(slug=row.slug, items=items,
+                                 ctx=_link_ctx(row))
 
 
-def _redirect_or_interstitial(target: str) -> Response:
+# кеш відрендереного HTML знімків нотаток: {snapshot_id: html}, FIFO
+_NOTE_HTML_CACHE: dict[int, str] = {}
+_NOTE_HTML_CACHE_MAX = 32
+_NOTE_HTML_LOCK = threading.Lock()
+
+
+def _note_page(row: M1Link) -> HTMLResponse:
+    """Сторінка зданої нотатки (знімок на момент здачі / останнього
+    «Оновити з нотатки»). HTML будується зі ЗБЕРЕЖЕНОГО Markdown знімка
+    тим самим безпечним рендерером: вхід заморожений, тож вчитель бачить
+    рівно здане, а виправлення рендерера застосовуються й до старих здач.
+    Посилання на файли — лише вкладення зі знімка (файли власника)."""
+    from app.services import m1_pages
+    snap = load_note_snapshot(row)
+    ctx = _link_ctx(row) or {}
+    ctx["kind"] = "note"
+    if snap is None:
+        return _err_page("Нотатку не знайдено",
+                         "Здана нотатка більше не доступна. Попросіть "
+                         "студента здати роботу ще раз.", "🔍", status=404,
+                         ctx=ctx)
+    atts = note_attachments(snap)
+    by_token = {str(a.get("token") or ""): a for a in atts if a.get("token")}
+
+    def _resolve(token: str) -> dict | None:
+        a = by_token.get(token)
+        if not a:
+            return None
+        return {"name": a.get("name") or "файл", "size": a.get("size"),
+                "url": a.get("url") or ""}
+
+    # знімок незмінний → рендер кешуємо за id знімка (у межах процесу),
+    # щоб анонімні відкриття не перераховували до 1 МБ Markdown щоразу
+    body_html = _NOTE_HTML_CACHE.get(snap.id) if snap.id else None
+    if body_html is None:
+        try:
+            body_html = m1_pages.markdown_to_safe_html(snap.body_md or "",
+                                                       resolve_file=_resolve)
+        except Exception:
+            _log.warning("note render failed for %s", row.slug, exc_info=True)
+            body_html = snap.body_html or ""
+        if snap.id:
+            with _NOTE_HTML_LOCK:
+                _NOTE_HTML_CACHE[snap.id] = body_html
+                while len(_NOTE_HTML_CACHE) > _NOTE_HTML_CACHE_MAX:
+                    _NOTE_HTML_CACHE.pop(next(iter(_NOTE_HTML_CACHE)))
+    files = [{"name": a.get("name") or "файл", "size": a.get("size"),
+              "url": a.get("url") or "", "mime": a.get("content_type") or ""}
+             for a in atts]
+    updated = utc_to_kyiv(snap.created_at).isoformat() if snap.created_at else None
+    return m1_pages.note_page(link_ctx=ctx, title=snap.title or "",
+                              body_html=body_html, files=files,
+                              updated_at=updated)
+
+
+def _redirect_or_interstitial(target: str,
+                              row: M1Link | None = None) -> Response:
     """Редірект лише на довірені хости itstep.org; інакше — проміжна
     сторінка з явним підтвердженням (захист від open redirect)."""
     if is_trusted_redirect_host(target):
@@ -1035,30 +1065,8 @@ def _redirect_or_interstitial(target: str) -> Response:
     except UnsafeUrl:
         return _err_page("Некоректне посилання",
                          "Ціль цього посилання недійсна.", "⚠️", status=400)
-    safe = _html.escape(target, quote=True)
-    host = _html.escape(urlsplit(target).hostname or "", quote=True)
-    page = f"""<!doctype html><html lang="uk"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>M1 ID</title><style>
-body{{margin:0;min-height:100vh;display:grid;place-items:center;
-background:#0B0E14;color:#8b93a7;font:14px/1.5 Inter,system-ui,sans-serif}}
-.c{{text-align:center;padding:32px;max-width:560px}}
-b{{color:#e7eaf3;font-size:16px}}
-p{{word-break:break-all}}
-a.go{{display:inline-block;margin-top:12px;padding:10px 18px;border-radius:11px;
-background:#5B7CFA;color:#fff;text-decoration:none;font-weight:600}}
-</style></head><body><div class="c"><div style="font-size:40px">🔗</div>
-<b>Перехід на зовнішній сайт</b>
-<p>Це посилання веде на <b>{host}</b>. M1 ID не контролює його вміст.</p>
-<p>{safe}</p>
-<a class="go" rel="noopener noreferrer nofollow" href="{safe}">Перейти</a>
-</div></body></html>"""
-    return HTMLResponse(page, headers={
-        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; "
-                                   "base-uri 'none'; form-action 'none'; "
-                                   "frame-ancestors 'none'",
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "no-referrer"})
+    from app.services import m1_pages
+    return m1_pages.interstitial_page(target, ctx=_link_ctx(row))
 
 
 def handle_open(row: M1Link, want_download: bool = False,
@@ -1073,11 +1081,15 @@ def handle_open(row: M1Link, want_download: bool = False,
                          "Власник деактивував це посилання.", "🔒",
                          status=410)
     register_open(row, loop)
+    if row.kind == "note":
+        # здана нотатка: сторінка зі знімком (і для /download теж —
+        # «оригіналу»-файла в нотатки немає)
+        return _note_page(row)
     if want_download and row.kind == "file":
         # пряме скачування оригіналу з fs-сервера itstep
-        return _redirect_or_interstitial(row.target_url)
+        return _redirect_or_interstitial(row.target_url, row)
     if row.kind == "url" or not row.media_json:
-        return _redirect_or_interstitial(row.target_url)
+        return _redirect_or_interstitial(row.target_url, row)
     return _gallery_page(row)
 
 

@@ -8,6 +8,8 @@
 		Link2,
 		MessageCircle,
 		Paperclip,
+		PenLine,
+		RefreshCw,
 		Send,
 		Trash2,
 		User,
@@ -21,6 +23,7 @@
 	import { safeUrl } from '$lib/sanitize';
 	import { cleanTeacher, hwKindTag } from '$lib/app/helpers';
 	import M1LinkModal from './M1LinkModal.svelte';
+	import EditSubmissionModal from './EditSubmissionModal.svelte';
 	import FileViewerModal from './FileViewerModal.svelte';
 	import { stagger, pressable, blurFade, shake, AnimatedNumber } from '$lib/motion';
 
@@ -60,6 +63,10 @@
 	let m1ModalOpen = $state(false);
 	let m1Count = $state(0);
 	let m1Opens = $state(0);
+	// є активне посилання M1 Provider → «Змінити здачу» міняє його вміст
+	let m1Active = $state(false);
+	// «Змінити здачу» / «Замінити роботу»
+	let editOpen = $state(false);
 
 	// лічильники поколінь: відповідь для вже неактуального ДЗ ігноруємо
 	let loadGen = 0;
@@ -69,12 +76,14 @@
 		const gen = ++linksGen;
 		m1Count = 0;
 		m1Opens = 0;
+		m1Active = false;
 		if (!open || !hw || !account) return;
 		try {
 			const items = (await api.links(account, hw.id)).items;
 			if (gen !== linksGen) return;
 			m1Count = items.length;
 			m1Opens = items.reduce((s, l) => s + (l.opens || 0), 0);
+			m1Active = items.some((l) => l.active);
 		} catch { /* некритично */ }
 	}
 	function disarm(): void {
@@ -264,7 +273,7 @@
 	// capture-фаза: переглядач файлів/M1-модалка поверх ще "відкриті" на момент події
 	function onKeydown(e: KeyboardEvent): void {
 		if (!open || e.key !== 'Escape' || e.defaultPrevented) return;
-		if (viewerOpen || m1ModalOpen) return; // Esc закриє лише верхнє вікно
+		if (viewerOpen || m1ModalOpen || editOpen) return; // Esc закриє лише верхнє вікно
 		if (delPhase === 'armed' || armResub) {
 			e.preventDefault();
 			disarm(); // Esc спершу скасовує підтвердження
@@ -346,9 +355,6 @@
 					{#if card.submitted_at && !card.submitted_at.startsWith('-0001')}
 						<div><dt><CalendarDays size={14} /> Здано</dt><dd>{fmtD(card.submitted_at)}</dd></div>
 					{/if}
-					{#if card.completed}
-						<div><dt><CalendarDays size={14} /> Завершено</dt><dd>{fmtD(card.completed)}</dd></div>
-					{/if}
 				</dl>
 
 				{#if card.description}
@@ -415,14 +421,16 @@
 
 		{#if !loading && !err && card}
 			<footer use:stagger={{ selector: ':scope > *', step: 50, y: 8, max: 6 }}>
-				{#if card.status !== 1 && card.status !== 2}
+				{#if card.is_academic_holiday}
+					<span class="chip st">Академвідпустка — здача недоступна</span>
+				{:else if card.status !== 1 && card.status !== 2}
 					<button class="btn primary" use:pressable onclick={() => onsubmitrequest('submit')}>
 						<Send size={16} /> Здати роботу
 						{#if card.late_penalty}
 							<span class="cost" title="Дедлайн давно минув — здача коштує монети">−{card.late_penalty} <Coins size={13} /></span>
 						{/if}
 					</button>
-				{:else if card.status === 1}
+				{:else if card.status === 1 && card.can_retake !== false}
 					<button
 						bind:this={resubBtn}
 						class="btn primary armable"
@@ -438,7 +446,20 @@
 					</button>
 				{/if}
 
-				{#if card.submission_id && card.status === 2}
+				{#if !card.is_academic_holiday && m1Active && [1, 2].includes(card.status)}
+					<!-- M1 Provider: міняємо вміст того самого посилання, без MyStat -->
+					<button class="btn ghost" use:pressable onclick={() => { disarm(); editOpen = true; }}
+						title="Замінити файли чи посилання — вчитель одразу побачить нову версію">
+						<PenLine size={16} /> Змінити здачу
+					</button>
+				{:else if card.submission_id && card.status === 2 && !card.is_academic_holiday}
+					<button class="btn ghost" use:pressable onclick={() => { disarm(); editOpen = true; }}
+						title="Видалити поточну здачу і здати нову однією дією">
+						<RefreshCw size={16} /> Замінити роботу
+					</button>
+				{/if}
+
+				{#if card.submission_id && card.status === 2 && !card.is_academic_holiday}
 					<button
 						bind:this={delBtn}
 						class="btn ghost armable"
@@ -470,6 +491,17 @@
 	account={account}
 	onclose={() => (m1ModalOpen = false)}
 	onchanged={() => { void load(); void loadLinks(); }}
+/>
+{/if}
+
+{#if open && hw}
+<EditSubmissionModal
+	open={editOpen}
+	{hw}
+	{card}
+	{account}
+	onclose={() => (editOpen = false)}
+	onchanged={() => { void load(); void loadLinks(); onchanged(); }}
 />
 {/if}
 

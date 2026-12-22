@@ -144,6 +144,9 @@ def handler(request: httpx.Request) -> httpx.Response:
             {"status": 2, "data": []},
             {"status": 1, "data": [HW_DONE_ITEM]},
         ])
+    if path.endswith("/homework/131607"):
+        # картка ДЗ: здача перевіряє статус (до виконання) перед create
+        return httpx.Response(200, json={"0": {**HW_ITEM, "status": 3}})
     if path.endswith("/user/file-token"):
         return httpx.Response(200, json={
             "url": "http://test/fs", "token": "FJWT",
@@ -394,7 +397,8 @@ with TestClient(app) as c:
           o0["total"] == 200.0 and o0["currency"] == "coins"
           and o0["status_label"] == "скасовано"
           and o0["items"][0]["title"] == "Стікери"
-          and o0["can_discard"] is True and o0["archived"] is True,
+          # status 5 (скасовано): can_discard сервера ігнорується (аудит)
+          and o0["can_discard"] is False and o0["archived"] is True,
           str(o0)[:220])
 
     r = c.post(
@@ -481,6 +485,9 @@ with TestClient(app) as c:
     from app.db.base import SessionLocal as _SL
     from app.db.models import MystatAccount as _MA
 
+    # прогріваємо кеш дашборда: замовлення в магазині (вище) скинуло
+    # снапшот balances — після списання монет він мусить перечитатись
+    c.get(f"/api/app/dashboard?__account={AID}", headers=H)
     _db = _SL()
     _acc = _db.get(_MA, AID)
     _acc.access_token_enc = "garbage-not-a-fernet-token"
@@ -505,7 +512,7 @@ with TestClient(app) as c:
     # кеш усе одно віддається (офлайн-first) — дані не зникли
     d2 = c.get(f"/api/app/dashboard?__account={AID}", headers=H).json()
     check("офлайн-first: свіжий кеш читається навіть із битим токеном",
-          d2["ok"] is True and d2["data"]["user"]["fio"] == "Тестов Тест")
+          d2["ok"] is True and d2["data"]["user"]["fio"] == "Тестов Тест", str(d2)[:300])
 
 print(f"\nПідсумок M3: {passed} PASS / {failed} FAIL")
 sys.exit(1 if failed else 0)

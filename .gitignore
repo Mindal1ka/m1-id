@@ -27,3 +27,8 @@ dist/
 
 # Telegram-бот: ексклюзивний lock воркера
 backend/.tg_bot.lock
+
+# дані користувачів і завантаження (README теки лишається)
+backend/data/**
+!backend/data/teacher_photos/
+!backend/data/teacher_photos/README.txt

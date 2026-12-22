@@ -2,7 +2,7 @@
 	import { ChevronLeft, Newspaper } from '@lucide/svelte';
 	import { api, type NewsDetail, type NewsItem } from '$lib/api/client';
 	import { store } from '$lib/stores/appStore.svelte';
-	import { sanitizeHtml } from '$lib/sanitize';
+	import { sanitizeHtml, safeUrl } from '$lib/sanitize';
 	import { friendlyError } from '$lib/errors';
 	import { Button, Dialog, EmptyState, ErrorState, Skeleton } from '$lib/ui';
 	import { stagger, pressable, blurFade, motionOK, fx } from '$lib/motion';
@@ -144,7 +144,11 @@
 					{fmtDay(detail.published_at)}{#if detail.author}
 						· {detail.author}{/if}
 				</p>
-				<div class="rich">{@html sanitizeHtml(detail.text)}</div>
+				{#if detail.file && safeUrl(detail.file)}
+					<a class="btn f" href={safeUrl(`${detail.file}${detail.file.includes('?') ? '&' : '?'}inline=true`)}
+						target="_blank" rel="noopener noreferrer">Відкрити дайджест (PDF)</a>
+				{/if}
+				{#if detail.text}<div class="rich">{@html sanitizeHtml(detail.text)}</div>{/if}
 			</div>
 		{/if}
 	{:else if listLoading}

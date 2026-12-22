@@ -59,6 +59,40 @@ export interface AuthPair {
 
 export type AccountStatus = 'active' | 'needs_relogin' | 'disabled';
 
+/** MCP: режим доступу посилання. */
+export type McpAccess = 'read' | 'write';
+
+export interface McpToolInfo {
+	name: string;
+	title: string;
+	read_only: boolean;
+	destructive: boolean;
+}
+
+export interface McpGroupInfo {
+	key: string;
+	title: string;
+	description: string;
+	default: boolean;
+	sensitive: boolean;
+	tools: McpToolInfo[];
+}
+
+/** Стан MCP-сервера користувача (GET /api/mcp). `path` = /mcp/<ключ>. */
+export interface McpStatus {
+	exists: boolean;
+	enabled: boolean;
+	path: string | null;
+	access: McpAccess;
+	groups: string[];
+	catalog: McpGroupInfo[];
+	tools_total: number;
+	created_at: string | null;
+	last_used_at: string | null;
+	last_client: string;
+	calls_count: number;
+}
+
 /** Жива сесія (кермо пристрою) зі списку /api/auth/sessions. */
 export interface SessionInfo {
 	id: string;
@@ -128,11 +162,27 @@ export interface BalanceItem {
 	rating?: number | null;
 }
 
+/** Знімок нотатки, зданої через M1 Provider (link.kind === 'note'). */
+export interface M1LinkNoteInfo {
+	snapshot_id: number;
+	note_id: number;
+	title: string;
+	/** байтів Markdown */
+	size: number;
+	/** скільки файлів-вкладень видно вчителю */
+	attachments: number;
+	note_updated_at: string | null;
+	/** коли зроблено знімок (здача / «Оновити з нотатки») */
+	snapshot_at: string | null;
+}
+
 export interface M1LinkView {
 	slug: string;
 	url: string;
-	kind: 'url' | 'file';
+	kind: 'url' | 'file' | 'note';
+	/** для kind='note' — порожній рядок (вміст у `note`) */
 	target_url: string;
+	note?: M1LinkNoteInfo | null;
 	homework_id: number;
 	hw_title: string;
 	hw_subject: string;
@@ -142,6 +192,63 @@ export interface M1LinkView {
 	opens: number;
 	last_opened_at: string | null;
 	created_at: string | null;
+}
+
+/** Версія вмісту короткого посилання (історія «Змінити здачу»). */
+export interface M1LinkVersion {
+	version: number;
+	kind: 'url' | 'file' | 'note';
+	target_url: string;
+	/** ім'я файлу або URL */
+	label: string;
+	size: number;
+	gallery: boolean;
+	gallery_possible: boolean;
+	/** submit — початкова здача, file/url/note — заміна, restore — повернення версії */
+	source: 'submit' | 'file' | 'url' | 'note' | 'restore' | string;
+	restored_from: number | null;
+	created_at: string | null;
+	current: boolean;
+}
+
+/** Посилання + що зараз здано + історія версій (модалка «Змінити здачу»). */
+export interface M1LinkEditView extends M1LinkView {
+	history: M1LinkVersion[];
+	current_label: string;
+	current_size: number;
+	gallery_possible: boolean;
+	updated_at: string | null;
+	account_seq: number;
+	/** просили галерею, але нові файли — не медіа */
+	gallery_unsupported?: boolean;
+	/** «Оновити з нотатки»: нотатка не змінилась — нова версія не створена */
+	unchanged?: boolean;
+}
+
+/** Як нотатку побачить вчитель (GET /api/links/notes/{id}/preview). */
+export interface NoteSubmitPreview {
+	note_id: number;
+	title: string;
+	/** чистий текст для прямої здачі в MyStat (з блоком «Вкладення») */
+	text: string;
+	attachments: { name: string; size: number | null; url: string }[];
+	/** скільки file:-посилань на чужі/видалені файли буде відкинуто */
+	dropped: number;
+	size: number;
+	note_updated_at: string | null;
+}
+
+export interface HwSubmitResult {
+	submission_id: number | null;
+	status: number;
+	files: string[];
+	archived?: boolean;
+	archived_name?: string | null;
+	m1_link?: M1LinkView | null;
+	replaced?: boolean;
+	previous_submission_id?: number | null;
+	/** здача нотаткою */
+	note?: { note_id: number; title: string; attachments: number; dropped: number; mode: 'itstep' | 'm1' } | null;
 }
 
 export interface HwItem {
@@ -180,14 +287,16 @@ export interface HwCard {
 	status_label: string;
 	assigned: string | null;
 	due: string | null;
-	completed: string | null;
+	is_retake?: boolean;
+	can_retake?: boolean;
+	is_academic_holiday?: boolean;
 	description: string;
 	attachment: string | null;
 	mark: number | string | null;
 	answer_text: string;
 	answer_files: string[];
 	submitted_at: string | null;
-	coins: number | null;
+	/** монет СПИСУЄТЬСЯ за здачу давно простроченого ДЗ (0 — безкоштовно) */
 	late_penalty?: number;
 	retake_cost?: number;
 	is_test: boolean;
@@ -769,6 +878,15 @@ export const api = {
 	sessionsRevokeOthers: (keep: string): Promise<{ revoked: number }> =>
 		postJson('/api/auth/sessions/revoke-others', { keep }),
 
+	// MCP-сервер (Налаштування → MCP)
+	mcpStatus: (): Promise<McpStatus> => getJson('/api/mcp'),
+	mcpEnable: (): Promise<McpStatus> => postJson('/api/mcp/enable'),
+	mcpDisable: (): Promise<McpStatus> => postJson('/api/mcp/disable'),
+	mcpRotate: (): Promise<McpStatus> => postJson('/api/mcp/rotate'),
+	mcpSettings: (b: { access?: McpAccess; groups?: string[] }): Promise<McpStatus> =>
+		putJson('/api/mcp/settings', b),
+	mcpDelete: (): Promise<McpStatus> => delJson('/api/mcp'),
+
 	accountsList: (): Promise<AccountOut[]> => getJson('/api/accounts'),
 	accountLink: (login_value: string, password: string) =>
 		postJson<{ account: AccountOut; created: boolean }>(
@@ -833,6 +951,80 @@ export const api = {
 		return request(`/api/links/${slug}/file${q}`, { method: 'POST', body: fd });
 	},
 
+	// --- «Змінити здачу»: вміст посилання після здачі + історія версій ---
+	/** Активне M1-посилання ДЗ з історією; link=null — здано напряму (itstep). */
+	linkByHomework: (accountId: number, homeworkId: number): Promise<{ link: M1LinkEditView | null }> =>
+		getJson(`/api/links/by-homework/${homeworkId}?__account=${accountId}`),
+	linkEdit: (slug: string): Promise<M1LinkEditView> =>
+		getJson(`/api/links/${encodeURIComponent(slug)}`),
+	/** Замінити вміст файлами (кілька → один .zip). gallery undefined — лишити як було. */
+	replaceLinkFiles: (
+		slug: string,
+		files: File[],
+		opts?: { gallery?: boolean; rename?: boolean; accountSeq?: number }
+	): Promise<M1LinkEditView> => {
+		const fd = new FormData();
+		for (const f of files) fd.append('files', f);
+		if (opts?.gallery !== undefined) fd.append('gallery', opts.gallery ? 'true' : 'false');
+		if (opts?.rename === false) fd.append('rename', 'false');
+		const q = opts?.accountSeq ? `?__account=${opts.accountSeq}` : '';
+		return request(`/api/links/${encodeURIComponent(slug)}/replace${q}`, { method: 'POST', body: fd });
+	},
+	replaceLinkUrl: (slug: string, url: string): Promise<M1LinkEditView> => {
+		const fd = new FormData();
+		fd.append('url', url);
+		return request(`/api/links/${encodeURIComponent(slug)}/replace`, { method: 'POST', body: fd });
+	},
+	setLinkGallery: (slug: string, enabled: boolean): Promise<M1LinkEditView> =>
+		request(`/api/links/${encodeURIComponent(slug)}/gallery`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ enabled })
+		}),
+	linkHistory: (slug: string): Promise<{ slug: string; items: M1LinkVersion[] }> =>
+		getJson(`/api/links/${encodeURIComponent(slug)}/history`),
+	restoreLinkVersion: (slug: string, version: number): Promise<M1LinkEditView> =>
+		request(`/api/links/${encodeURIComponent(slug)}/restore/${version}`, { method: 'POST' }),
+	/** «Оновити з нотатки»: новий знімок нотатки як нова версія посилання.
+	 *  noteId не задано — та сама нотатка, що вже здана. */
+	linkFromNote: (slug: string, noteId?: number): Promise<M1LinkEditView> =>
+		request(`/api/links/${encodeURIComponent(slug)}/note`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(noteId ? { note_id: noteId } : {})
+		}),
+	/** Попередній перегляд здачі нотаткою (текст, вкладення). */
+	notePreview: (noteId: number): Promise<NoteSubmitPreview> =>
+		getJson(`/api/links/notes/${noteId}/preview`),
+	/** «Замінити роботу» (status 2): видалити здачу і здати нову однією дією. */
+	replaceSubmission: (
+		accountId: number,
+		homeworkId: number,
+		comment: string,
+		files: File[],
+		opts?: {
+			link?: string;
+			provider?: 'itstep' | 'm1';
+			open_in_browser?: boolean;
+			rename?: boolean;
+			/** замінити ТЕКСТОМ нотатки (лише itstep) */
+			note_id?: number;
+		}
+	): Promise<HwSubmitResult> => {
+		const fd = new FormData();
+		fd.append('comment', comment);
+		for (const f of files) fd.append('files', f);
+		if (opts?.note_id) fd.append('note_id', String(opts.note_id));
+		if (opts?.link) fd.append('link', opts.link);
+		if (opts?.provider) fd.append('provider', opts.provider);
+		if (opts?.open_in_browser) fd.append('open_in_browser', 'true');
+		if (opts?.rename === false) fd.append('rename', 'false');
+		return request(`/api/app/homework/${homeworkId}/replace?__account=${accountId}`, {
+			method: 'POST',
+			body: fd
+		});
+	},
+
 	// --- наше агреговане API (M3) ---
 	dashboard: (accountId: number, force = false): Promise<Dashboard> =>
 		getJson(`/api/app/dashboard?__account=${accountId}${force ? '&force=true' : ''}`),
@@ -861,11 +1053,15 @@ export const api = {
 			link?: string;
 			provider?: 'itstep' | 'm1';
 			open_in_browser?: boolean;
+			retake?: boolean;
+			/** здати нотатку: itstep — текстом, m1 — сторінкою-знімком */
+			note_id?: number;
 		}
-	): Promise<{ submission_id: number | null; status: number; files: string[]; archived?: boolean; archived_name?: string | null; m1_link?: M1LinkView | null }> => {
+	): Promise<HwSubmitResult> => {
 		const fd = new FormData();
 		fd.append('comment', comment);
 		for (const f of files) fd.append('files', f);
+		if (opts?.note_id) fd.append('note_id', String(opts.note_id));
 		if (opts?.zip_mode) fd.append('zip_mode', opts.zip_mode);
 		if (opts?.zip_name) fd.append('zip_name', opts.zip_name);
 		if (opts?.compress_level !== undefined) fd.append('compress_level', String(opts.compress_level));
@@ -873,6 +1069,7 @@ export const api = {
 		if (opts?.link) fd.append('link', opts.link);
 		if (opts?.provider) fd.append('provider', opts.provider);
 		if (opts?.open_in_browser) fd.append('open_in_browser', 'true');
+		if (opts?.retake) fd.append('retake', 'true');
 		return request(
 			`/api/app/homework/${homeworkId}/submit?__account=${accountId}`,
 			{ method: 'POST', body: fd }
@@ -1250,6 +1447,9 @@ export interface PluginRunRow {
 
 export interface NewsItem {
 	id: number;
+	/** 'digest' — PDF-дайджест у полі file */
+	type?: string | null;
+	file?: string | null;
 	title: string;
 	preview: string;
 	image: string | null;
@@ -1480,6 +1680,8 @@ export type PaymentsView = {
 	online_link: string | null;
 	instruction_link: string | null;
 	student_cost: number | null;
+	is_debtor?: boolean;
+	recommended_payment?: number;
 	debtor_status: number;
 	debt_amount: number;
 	next_date: string | null;

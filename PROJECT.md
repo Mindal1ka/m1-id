@@ -15,7 +15,8 @@
 Дизайн — «Aurora Glass»: темна тема, скло, суцільні кольори без градієнтів.
 
 **Прод:** `m1id.xyz` (фронт + бекенд на одному домені). **Дев:** фронт 5173, бек 8080
-(порти через `start_host_backend.bat` / `start_host_frontend.bat` / `scripts/dev_check.ps1`).
+(порти через `backend/start.py` / `frontend/scripts/start.mjs` / `scripts/dev_check.ps1`;
+прод крутить M1 Control — сервіс `m1-id`).
 
 ---
 
@@ -162,6 +163,10 @@ PII підмінюється псевдонімами (`sanitizer.py` → `#T1`)
 як і решта `/api/*`, окремого воркера/egress-шару немає.
 
 ---
+
+## MCP-сервер (`backend/app/mcp`, 2026-11-04)
+
+M1 ID доступний AI-асистентам (Claude, ChatGPT, Cursor, Claude Code) як MCP-сервер: `POST /mcp/<ключ>` (Streamable HTTP, JSON-RPC). 101 інструмент у 11 групах покриває все API M1 ID; інструменти викликають наявні `/api/*` in-process від імені власника ключа. Ключ — прямо в посиланні; керування — «Налаштування → MCP» (`McpModal.svelte`): вмикач, копіювання посилання, ротація, доступ «лише читання / читання і дії», групи інструментів. Деталі — `PROJECT_MAP.md`, розділ 8.14. Тест: `smoke_test_mcp.py`.
 
 ## Сусідні каталоги (не частина прод-шляху)
 

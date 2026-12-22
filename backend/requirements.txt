@@ -1,7 +1,7 @@
 fastapi>=0.115
 uvicorn[standard]>=0.32
 # Granian (Rust HTTP-шар): швидший за uvicorn на ~15-25% на нашому профілі
-# (замір scripts/loadtest_run.ps1). Обидва батники стартують через granian,
+# (замір scripts/loadtest_run.ps1). Лаунчер start.py (start і dev) стартує через granian,
 # fallback на uvicorn лишається. [reload] — авто-рестарт у дев-режимі.
 granian[reload]>=2.8
 httpx>=0.28

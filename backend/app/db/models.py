@@ -436,3 +436,55 @@ class TeacherPhoto(Base):
         String(32), unique=True, index=True, default=lambda: secrets.token_urlsafe(16))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class McpKey(Base):
+    """Ключ MCP-сервера користувача (один на користувача).
+
+    Ключ передається прямо в URL (`/mcp/<ключ>`), тож у БД зберігаємо:
+    `key_hash` = sha256(ключ) — для пошуку за запитом, і `key_enc` —
+    Fernet-шифр ключа, щоб показати посилання в налаштуваннях повторно.
+    `access`: "read" — лише читання, "write" — також дії (здача ДЗ, покупки…).
+    `groups_json`: JSON-список увімкнених груп інструментів (app/mcp/registry.py)."""
+
+    __tablename__ = "mcp_keys"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    key_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    key_enc: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    access: Mapped[str] = mapped_column(String(8), default="read")
+    groups_json: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=None
+    )
+    last_client: Mapped[str] = mapped_column(String(120), default="")
+    calls_count: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class UploadTicket(Base):
+    """Квиток на завантаження файлів з коду (curl / python) без сесії.
+
+    Видається на 30 хв (`POST /api/uploads/tickets` або MCP `m1_upload_url`).
+    Секрет живе лише в URL `/api/uploads/t/<секрет>`; у БД — тільки
+    `token_hash` = sha256(секрет) у hex. Лічильники `used_bytes`/`files_count`
+    обмежують сумарний обсяг і кількість файлів на один квиток.
+    `source`: "web" | "mcp" — звідки видано; `note` — довільна примітка."""
+
+    __tablename__ = "upload_tickets"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    used_bytes: Mapped[int] = mapped_column(BigInteger, default=0)
+    files_count: Mapped[int] = mapped_column(Integer, default=0)
+    source: Mapped[str] = mapped_column(String(8), default="web")
+    note: Mapped[str] = mapped_column(String(200), default="")

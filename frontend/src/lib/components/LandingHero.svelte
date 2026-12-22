@@ -4,33 +4,25 @@
 	import { fallback } from '$lib/landing/reveal';
 	import '$lib/landing/motion.css';
 
-	// Hero лендінгу з моушном: рекламне інтро на весь екран → збірка заголовка
+	// Hero лендінгу з моушном: збірка заголовка
 	// → удар по «має» → при скролі літери розвалюються на скріншот застосунку.
 	// Розмітка пререндериться (SEO, читається без JS); оживляє її $lib/landing/motion.ts.
 
 	let root: HTMLElement | undefined = $state();
-	let ad: HTMLElement | undefined = $state();
 	let canvas: HTMLCanvasElement | undefined = $state();
-	let skip: HTMLButtonElement | undefined = $state();
 
-	// Інлайн-скрипт у <head>: ставить html.lh-anim / lh-ad-on ДО першого кадру,
+	// Інлайн-скрипт у <head>: ставить html.lh-anim ДО першого кадру,
 	// щоб не блимав готовий заголовок. Запобіжник: якщо JS-бандл не стартував
-	// за 4 с — знімаємо класи, і сторінка показується статично.
+	// за 4 с — знімаємо клас, і сторінка показується статично.
 	const headScript =
 		'<script>try{if(!matchMedia("(prefers-reduced-motion: reduce)").matches){' +
-		'var h=document.documentElement;h.classList.add("lh-anim","lh-ad-on");' +
-		'setTimeout(function(){if(!window.__lhMounted)h.classList.remove("lh-anim","lh-ad-on")},4000)}}catch(e){}<' +
+		'var h=document.documentElement;h.classList.add("lh-anim");' +
+		'setTimeout(function(){if(!window.__lhMounted)h.classList.remove("lh-anim")},4000)}}catch(e){}<' +
 		'/script>';
 
 	onMount(() => {
-		if (!root || !ad || !canvas || !skip) return;
-		return mountLandingMotion({
-			root,
-			ad,
-			canvas,
-			skip,
-			brand: document.querySelector<HTMLElement>('.landing .brand')
-		});
+		if (!root || !canvas) return;
+		return mountLandingMotion({ root, canvas });
 	});
 </script>
 
@@ -75,6 +67,4 @@
 	</div>
 </section>
 
-<div class="lh-ad" aria-hidden="true" bind:this={ad}></div>
 <canvas class="lh-fx" aria-hidden="true" bind:this={canvas}></canvas>
-<button class="lh-skip" type="button" hidden bind:this={skip}>Пропустити →</button>
