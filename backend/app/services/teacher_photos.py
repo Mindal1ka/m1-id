@@ -36,13 +36,17 @@ import httpx
 from app.core.config import BASE_DIR, get_settings
 from app.db.base import SessionLocal
 from app.db.models import MystatAccount, Snapshot, TeacherPhoto, utcnow
+from app.services.itstep_storage import is_itstep_storage_url
 
 _log = logging.getLogger("m1id.teachers")
 
 # Як часто перевіряти ОДИН акаунт (сек)
 CHECK_EVERY = 24 * 3600
 # Секції, у відповідях яких бувають фото викладачів
-_RELEVANT = ("homework", "stat_marks", "stat_marks_year", "reviews")
+# (розклад: lesson.photo_pas і task_attendance_comment_created_by — теж фото
+#  викладача, офіційний клієнт показує їх через той самий avatar-pipe)
+_RELEVANT = ("homework", "stat_marks", "stat_marks_year", "reviews",
+             "schedule_week", "schedule_month")
 # Ліміти завантаження: лише файли itstep.org і лише зображення до 3 МБ
 _MAX_BYTES = 3 * 1024 * 1024
 _ALLOWED_ROOT = "itstep.org"
@@ -251,7 +255,16 @@ def _allowed(url: str) -> bool:
     except ValueError:
         return False
     host = (u.hostname or "").lower()
+    # офіційний клієнт (chunk QDEaLEIO): https://logbook… → аватар за замовч.
+    if host.startswith("logbook"):
+        return False
     return u.scheme == "https" and (host == _ALLOWED_ROOT or host.endswith("." + _ALLOWED_ROOT))
+
+
+def _thumb_url(url: str) -> str:
+    """Мініатюра, яку завжди бере офіційний клієнт: ?r=face&h=250&f=webp
+    (оригінали бувають > 3 МБ і тоді відкидались)."""
+    return url + ("&" if "?" in url else "?") + "r=face&h=250&f=webp"
 
 
 def _account_ctx(account_id: int) -> tuple[str, dict[str, int]] | None:
@@ -371,10 +384,12 @@ async def _fetch(client: httpx.AsyncClient, url: str) -> tuple[bytes, str] | Non
 
 async def _download(client: httpx.AsyncClient, url: str) -> tuple[bytes, str] | None:
     """Завантаження фото: редіректи вручну (до 3), кожен хоп - через
-    _allowed() (https і *.itstep.org). Клієнт має follow_redirects=False."""
+    _allowed() (https і *.itstep.org); ціль редиректу може бути й бакетом
+    itstep у Backblaze B2 (fs*.itstep.org з 12.2026 віддає 302 туди).
+    Клієнт має follow_redirects=False."""
     cur = url
-    for _ in range(_MAX_REDIRECTS + 1):
-        if not _allowed(cur):
+    for hop in range(_MAX_REDIRECTS + 1):
+        if not (_allowed(cur) or (hop > 0 and is_itstep_storage_url(cur))):
             return None
         async with client.stream("GET", cur) as resp:
             if resp.status_code in (301, 302, 303, 307, 308):
@@ -422,7 +437,10 @@ async def _collect(account_id: int, cands: list[tuple[str, int | None, str]]) ->
             _inflight.add(key)
             try:
                 if need_file:
-                    got = await _download(client, url)
+                    # source_url лишається «голим» — порівняння змін не ламається
+                    got = await _download(client, _thumb_url(url))
+                    if got is None:
+                        got = await _download(client, url)
                     if got is None:
                         continue
                     data, ctype = got

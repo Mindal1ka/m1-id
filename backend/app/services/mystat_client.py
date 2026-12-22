@@ -103,6 +103,20 @@ def _headers(token: str | None = None, language: str = "uk",
     return headers
 
 
+def has_admin_permission(me: Any) -> bool:
+    """hasAdminPermission офіційного клієнта: rolePerm.*.* містить
+    'admin.mystat.view'."""
+    rp = me.get("rolePerm") if isinstance(me, dict) else None
+    if not isinstance(rp, dict):
+        return False
+    for group in rp.values():
+        if isinstance(group, dict):
+            for v in group.values():
+                if isinstance(v, list) and "admin.mystat.view" in v:
+                    return True
+    return False
+
+
 def extract_error(resp: httpx.Response) -> str:
     """Людське повідомлення з будь-якого формату помилок mapi."""
     try:
@@ -113,6 +127,10 @@ def extract_error(resp: httpx.Response) -> str:
         parts = [str(i.get("message", i)) for i in data if isinstance(i, dict)]
         return "; ".join(parts) if parts else str(data)[:200]
     if isinstance(data, dict):
+        # 403 mapi: {data:{message}} — так його читає офіційний інтерсептор
+        inner = data.get("data")
+        if isinstance(inner, dict) and inner.get("message"):
+            return str(inner["message"])[:200]
         for key in ("error", "message", "status"):
             if key in data and data[key] not in ("error", None):
                 return str(data[key])[:200]
@@ -211,8 +229,11 @@ def refresh_token(old_token: str, language: str = "uk",
             json={},
             headers=_headers(old_token, language, user_id),
         )
-    if resp.status_code != 200:
+    if resp.status_code in (400, 401, 403):
         return None
+    if resp.status_code != 200:
+        # 5xx/таймаут — транзієнтно, не «сесія мертва» (як async-версія)
+        raise MystatError(resp.status_code, extract_error(resp))
     return _extract_token(resp)
 
 
@@ -406,10 +427,10 @@ def parse_me(me: dict[str, Any]) -> dict[str, str]:
 
     profiles = list(_iter_profiles())
 
-    # фото: перший профіль із фото
+    # фото: перший профіль із фото (офіційно — photo_alternative ?? photo)
     photo = ""
     for p in profiles:
-        photo = str(p.get("photo") or "")
+        photo = str(p.get("photo_alternative") or p.get("photo") or "")
         if photo:
             break
 

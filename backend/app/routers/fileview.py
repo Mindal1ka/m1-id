@@ -29,6 +29,7 @@ from app.core.responses import ApiError
 from app.db.models import User
 from app.deps import get_current_user
 from app.services import mystat_client as ms
+from app.services.itstep_storage import is_itstep_storage_url
 from app.services.ratelimit import rate_limit_user
 
 _log = logging.getLogger("m1id")
@@ -87,6 +88,15 @@ def _validate_url(url: str) -> str:
     if not parsed.path.startswith("/api/v1/files/"):
         raise ApiError(400, "file_bad_url", "url", "only_itstep_files_allowed")
     return url
+
+
+def _validate_redirect(url: str) -> str:
+    """Ціль редиректу: те саме, що й вхідний URL, АБО підписане
+    посилання на бакет itstep у Backblaze B2 (fs*.itstep.org з 12.2026
+    віддає 302 туди — без цього в'ювер падав з only_itstep_files_allowed)."""
+    if is_itstep_storage_url(url):
+        return url
+    return _validate_url(url)
 
 
 def _upstream_filename(content_disposition: str, url: str) -> str:
@@ -175,6 +185,35 @@ async def _stream_spooled(fh) -> AsyncIterator[bytes]:
         fh.close()
 
 
+async def _fs_name(user: User, url: str) -> str | None:
+    """Ім'я файлу з fs-сервісу itstep через будь-який активний акаунт
+    користувача. Наші власні M1-посилання не чіпаємо."""
+    host = (urlparse(url).hostname or "").lower()
+    if not (host == _ALLOWED_ROOT or host.endswith(_ALLOWED_HOST_SUFFIX)):
+        return None
+    from app.db.base import SessionLocal
+    from app.db.models import MystatAccount
+    from app.services import links as _links
+
+    db = SessionLocal()
+    try:
+        acc = (db.query(MystatAccount)
+               .filter(MystatAccount.user_id == user.id,
+                       MystatAccount.status == "active").first())
+        if acc is None:
+            return None
+        info = await _links.fs_file_info(acc, url)
+    finally:
+        db.close()
+    if not info:
+        return None
+    name = str(info.get("client_name") or "").strip()
+    ext = str(info.get("ext") or "").strip().lstrip(".")
+    if name and ext and not name.lower().endswith("." + ext.lower()):
+        name = f"{name}.{ext}"
+    return _safe_filename(name) if name else None
+
+
 @router.get("/view", dependencies=[rate_limit_user(times=60)])
 async def view(url: str = Query(..., min_length=8),
                user: User = Depends(get_current_user)):
@@ -209,7 +248,7 @@ async def view(url: str = Query(..., min_length=8),
                 raise ApiError(502, "file_fetch_failed", "url",
                                "file_temporarily_unreachable")
             current = str(httpx.URL(current).join(loc))
-            _validate_url(current)
+            _validate_redirect(current)
             continue
         break
 
@@ -255,6 +294,10 @@ async def view(url: str = Query(..., min_length=8),
     ctype = _guess_ctype(resp, current)
     fname = _safe_filename(
         _upstream_filename(resp.headers.get("content-disposition", ""), current))
+    if "." not in fname:
+        # fs не дав імені (лише хеш) → як офіційний клієнт: {url}/info/{hash}
+        # → client_name/ext (без розширення docx/zip не відрендеряться)
+        fname = await _fs_name(user, target) or fname
 
     # Allowlist для inline: лише безпечні типи. Решта (html/svg/xml та
     # невідомі) — attachment; активні типи віддаємо як octet-stream.

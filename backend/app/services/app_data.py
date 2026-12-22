@@ -406,8 +406,14 @@ async def delete_submission(db, account: MystatAccount, homework_id: int) -> dic
     → 200 true; id здачі = homework_stud.id у картці."""
     card = await homework_card(db, account, homework_id)  # 404/502 всередині
     sid = ((card.get("homework_stud") or {}).get("id"))
-    if not sid:
-        raise ApiError(409, "hw_nothing_to_delete", "__all__", "no_submission")
+    # Офіційний клієнт (chunk D06T) показує «видалити» ЛИШЕ при
+    # status === Examination (2) і не в академвідпустці. homework_stud.id
+    # є навіть у НЕЗДАНИХ ДЗ (live 1384656), тож сам id нічого не гарантує:
+    # без цієї перевірки DELETE міг знести вже оцінену роботу (status 1).
+    if not sid or card.get("status") != 2:
+        raise ApiError(409, "hw_nothing_to_delete", "__all__", "not_under_review")
+    if _is_academic_holiday(card):
+        raise ApiError(409, "hw_academic_holiday", "__all__", "academic_holiday")
 
     try:
         token = decrypt_secret(account.access_token_enc)
@@ -460,6 +466,27 @@ async def delete_submission(db, account: MystatAccount, homework_id: int) -> dic
     except Exception:
         pass
     return {"deleted": True, "submission_id": sid}
+
+
+def _is_academic_holiday(card: dict) -> bool:
+    """Як у офіційному клієнті: Number(data.is_academic_holiday) === 1."""
+    try:
+        return int(card.get("is_academic_holiday") or 0) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+def _hw_returned(stud: dict, status: Any) -> bool:
+    """«Повернуто на доопрацювання»: офіційний клієнт дивиться
+    homework_stud.status === 5 (Retake); поле is_retake в бандлах не
+    використовується (live: stud.status=5 при is_retake="0")."""
+    return (str(stud.get("status")) == "5" or str(status) == "5"
+            or str(stud.get("is_retake")) == "1")
+
+
+def _null_date(v: Any) -> Any:
+    """mapi віддає «-0001-11-30» замість null для незданих робіт."""
+    return None if not v or str(v).startswith("-") else v
 
 
 def _file_links(raw: Any) -> list[str]:
@@ -586,6 +613,7 @@ def homework_card_view(c: dict) -> dict:
     stud = c.get("homework_stud") or {}
     hwc = c.get("homework_comment") or {}
     st = c.get("status")
+    returned = _hw_returned(stud, st)
     if st in (5, 6):  # прострочене — як «до виконання» (як і в списку), здавати можна
         st = 3
     history = [
@@ -611,16 +639,26 @@ def homework_card_view(c: dict) -> dict:
         "status": st,
         "status_label": HW_STATUS_LABEL.get(st, "?"),
         "assigned": c.get("creation_time") or None,
-        "due": c.get("overdue_time") or None,
-        "completed": c.get("completion_time") or None,
+        # Дедлайн, який показує MyStat, — completion_time (chunk D06T);
+        # overdue_time на день пізніше і потрібен лише для правила −20.
+        "due": c.get("completion_time") or c.get("overdue_time") or None,
         "description": c.get("comment") or "",
         "attachment": c.get("file_path") or None,
         "mark": stud.get("mark"),
         "answer_text": stud.get("stud_answer") or "",
         "answer_files": answer_files,
-        "submitted_at": stud.get("creation_time") or None,
-        "submission_id": stud.get("id"),
-        "coins": c.get("coins_to_close_deadline"),
+        "submitted_at": _null_date(stud.get("creation_time")),
+        # id здачі є і в незданих ДЗ — віддаємо його лише коли робота здана
+        "submission_id": stud.get("id") if c.get("status") in (1, 2) else None,
+        "is_retake": returned,
+        "is_academic_holiday": _is_academic_holiday(c),
+        # перездача (−2) — лише для виконаних, не для есе (як офіційно)
+        "can_retake": (c.get("status") == 1 and _autotest_kind(c) != "essay"
+                       and not _is_academic_holiday(c)),
+        # Поля "coins" (= coins_to_close_deadline) тут навмисно немає: це
+        # ЦІНА платної пізньої здачі (однакова 20 в усіх ДЗ), а не нагорода,
+        # і AI-агент читав голе "coins": 20 як «+20 за кожне ДЗ». В офіційному
+        # клієнті нагороди за здачу ДЗ немає; this.coins там — баланс учня.
         # ціна здачі: −20 для давно простроченого, −2 за перездачу виконаного
         "late_penalty": (_late_penalty(c.get("overdue_time"),
                                        stud.get("unlock_expire"),
@@ -634,12 +672,7 @@ def homework_card_view(c: dict) -> dict:
         "autotest_status": c.get("autotest_status"),
         "autotest_result": c.get("autotest_result"),
         "teacher_comment": hwc.get("text_comment") or "",
-        "history": [
-            {"type": h.get("type_name"), "text": h.get("comment"),
-             "date": h.get("date"), "file": h.get("file")}
-            for h in (stud.get("communication_history") or [])
-            if isinstance(h, dict)
-        ],
+        "history": history,
     }
 
 
@@ -656,9 +689,12 @@ def norm_homework(x: dict, group_status: int | None = None) -> dict:
     # а спізнення показуємо червоним чипом за датою дедлайну.
     # Ретейк (5) теж окремої категорії не має — це «до виконання»
     # з бейджем is_retake.
+    returned = _hw_returned(stud, status)
     if status in (5, 6):
         status = 3
-    due_raw = x.get("overdue_time") or None
+    # показуваний дедлайн — completion_time (як у MyStat), overdue_time —
+    # лише для правила платної здачі (офіційний клієнт рахує −182 від нього)
+    due_raw = x.get("completion_time") or x.get("overdue_time") or None
     late_penalty = 0
     if status == 3 and due_raw:
         try:
@@ -668,7 +704,7 @@ def norm_homework(x: dict, group_status: int | None = None) -> dict:
         except ValueError:
             pass
         late_penalty = _late_penalty(
-            due_raw, stud.get("unlock_expire"),
+            x.get("overdue_time") or due_raw, stud.get("unlock_expire"),
             x.get("default_deadline_days"), x.get("coins_to_close_deadline"))
     # здані роботи (на перевірці / виконано) простроченими бути не можуть —
     # вони здані; «прострочено» чесно лише для «до виконання» і ретейка
@@ -681,6 +717,9 @@ def norm_homework(x: dict, group_status: int | None = None) -> dict:
         "teacher": x.get("fio_teach") or "",
         "assigned": x.get("creation_time") or None,
         "due": due_raw,
+        # момент, після якого ДЗ прострочене (overdue_time = наступний день
+        # після дедлайну) — для нагадувань і правила −20
+        "deadline_at": x.get("overdue_time") or due_raw,
         "status": status,
         "status_label": HW_STATUS_LABEL.get(status, "?"),
         "mark": stud.get("mark"),
@@ -689,7 +728,7 @@ def norm_homework(x: dict, group_status: int | None = None) -> dict:
         "kind": _hw_kind(x),
         "is_test": _autotest_kind(x) == "test",
         "is_essay": _autotest_kind(x) == "essay",
-        "is_retake": str(stud.get("is_retake")) == "1",
+        "is_retake": returned,
         "overdue_days": int(overdue),
         "late_penalty": int(late_penalty),
         "retake_cost": RETAKE_COST_COINS,
@@ -738,10 +777,16 @@ def _norm_activity(i: dict) -> dict:
         "subtitle": name if lesson else "",
         "mark": i.get("mark"),
         "icon": i.get("icon"),
+        "mark_type": i.get("mark_type"),
+        # як resolveAwards офіційного клієнта: awards[] або верхні
+        # award_alias/award_value, якщо масив порожній
         "awards": [
             {"alias": a.get("award_alias"), "value": a.get("award_value", 0)}
-            for a in (i.get("awards") or [])
-            if a.get("award_value")
+            for a in ((i.get("awards") or [])
+                      or ([{"award_alias": i.get("award_alias"),
+                            "award_value": i.get("award_value")}]
+                          if i.get("award_alias") else []))
+            if isinstance(a, dict) and a.get("award_value")
         ],
     }
 
@@ -816,7 +861,9 @@ async def activity_page(db, account, page: int = 1,
         "page": page,
         "per_page": per_page,
         "total_pages": total_pages,
-        "total_count": _h("x-pagination-total-count"),
+        # mapi не шле x-pagination-total-count (live) — оцінка зверху
+        "total_count": (_h("x-pagination-total-count")
+                        or total_pages * per_page),
         "has_more": page < total_pages,
     }
 
@@ -944,7 +991,7 @@ def norm_lesson(l: dict) -> dict:
     }
 
 
-def marks_view(payloads: dict[str, Any]) -> dict:
+def marks_view(payloads: dict[str, Any], month_only: bool = False) -> dict:
     """statistic/marks → предмети з середнім + повна стрічка оцінок.
 
     Секція stat_marks_year тягнеться БЕЗ period → вся історія (2023+),
@@ -977,10 +1024,11 @@ def marks_view(payloads: dict[str, Any]) -> dict:
                 mark_val = float(m.get("mark"))
             except (TypeError, ValueError):
                 continue
+            # 0 = тестування (валідний тип!), None — лише якщо поля немає
             try:
-                tw = int(str(m.get("type_work") or "").strip() or "0")
-            except ValueError:
-                tw = 0
+                tw = int(str(m.get("type_work")).strip())
+            except (TypeError, ValueError):
+                tw = None
             marks.append({
                 "date": _iso_or_ymd(m),
                 "mark": int(mark_val) if mark_val.is_integer() else mark_val,
@@ -989,8 +1037,11 @@ def marks_view(payloads: dict[str, Any]) -> dict:
                 "teacher": m.get("fio_teach") or "",
                 "photo": m.get("photo_pas") or "",
                 "comment": m.get("comment") or "",
-                "type_work": tw or None,
+                "type_work": tw,
             })
+    if month_only:
+        ym = _kyiv_today().strftime("%Y-%m")
+        marks = [m for m in marks if str(m["date"])[:7] == ym]
 
     per_subject: dict[str, dict] = {}
     for m in marks:
@@ -1107,7 +1158,9 @@ async def submit_homework(db, account: MystatAccount, homework_id: int,
                           rename: bool = True,
                           link: str = "",
                           provider: str = "itstep",
-                          open_in_browser: bool = False) -> dict:
+                          open_in_browser: bool = False,
+                          retake: bool = False,
+                          note_snapshot: dict | None = None) -> dict:
     """Здавання домашки. Живий контракт, знятий З ОФІЦІЙНОГО КЛІЄНТА
     користувачем і підтверджений probe_answertext.py (відкат через delete):
       1) якщо є файли: GET /user/file-token → POST {url} multipart
@@ -1127,8 +1180,21 @@ async def submit_homework(db, account: MystatAccount, homework_id: int,
     "always" (завжди архівувати, навіть один файл), "off" (без архівації,
     кілька файлів → помилка hw_zip_required). `zip_name` — ім'я архіва
     без розширення, `compress_level` — 0..9 (0 = зберігання без стиснення).
+
+    `note_snapshot` — здача НОТАТКОЮ через M1 Provider (див.
+    app/services/note_submit.py, build_snapshot): створюється посилання
+    kind="note" зі знімком нотатки. Лише provider="m1", без файлів і
+    посилання, не для есе. Пряма здача нотатки (itstep) сюди приходить
+    звичайним текстом у `comment` — окремого параметра не потребує.
     """
-    if not files and not (comment or "").strip() and not (link or "").strip():
+    if note_snapshot is not None:
+        if files or (link or "").strip():
+            raise ApiError(422, "hw_note_exclusive", "note_id",
+                           "note_cannot_be_combined_with_files_or_link")
+        if provider != "m1":
+            raise ApiError(422, "hw_provider_invalid", "provider",
+                           "note_snapshot_requires_provider_m1")
+    if not files and not (comment or "").strip() and not (link or "").strip()             and note_snapshot is None:
         # ні файла, ні тексту, ні посилання — немає чого здавати
         raise ApiError(422, "hw_file_required", "files",
                        "at_least_one_file_or_comment")
@@ -1139,6 +1205,33 @@ async def submit_homework(db, account: MystatAccount, homework_id: int,
     if provider not in ("itstep", "m1"):
         raise ApiError(422, "hw_provider_invalid", "provider",
                        "must_be_itstep_or_m1")
+
+    # Передумови офіційного клієнта (chunk D06T, canSubmitHomework):
+    # !isAcademicHoliday && (status ∈ {3,5,6} || відкрито перездачу).
+    # Перездача (−2 монети) — лише для виконаних (1) і не для есе; есе
+    # (is_autotest=2) приймає тільки текст. Картка сама робить refresh.
+    card = await homework_card(db, account, homework_id)
+    st_raw = card.get("status")
+    if _is_academic_holiday(card):
+        raise ApiError(409, "hw_academic_holiday", "__all__", "academic_holiday")
+    if st_raw == 2:
+        raise ApiError(409, "hw_under_review", "__all__",
+                       "already_submitted_awaiting_check")
+    is_essay = _autotest_kind(card) == "essay"
+    if st_raw == 1:
+        if is_essay:
+            raise ApiError(409, "hw_retake_unavailable", "__all__",
+                           "essay_cannot_be_retaken")
+        if not retake:
+            raise ApiError(409, "hw_retake_required", "retake",
+                           "already_checked_pass_retake_true_costs_2_coins")
+    if is_essay and (files or (link or "").strip()):
+        raise ApiError(422, "hw_essay_text_only", "files",
+                       "essay_accepts_text_only")
+    if is_essay and note_snapshot is not None:
+        # есе = лише текст: нотатку для есе здають напряму (itstep) текстом
+        raise ApiError(422, "hw_essay_note_m1", "provider",
+                       "essay_accepts_text_only_submit_note_directly")
 
     try:
         token = decrypt_secret(account.access_token_enc)
@@ -1239,57 +1332,96 @@ async def submit_homework(db, account: MystatAccount, homework_id: int,
     links: list[str] = []
     names: list[str] = []
     if files:
-        try:
-            r = await ms.request_async(
-                "GET", f"/v1/mystat/{alias}/user/file-token",
-                token=token, language=language, user_id=uid)
-        except httpx.HTTPError as exc:
-            raise _mapi_unreachable(exc) from exc
-        if r.status_code != 200:
-            raise ApiError(502, "mystat_unavailable", "__all__",
-                           f"file_token_status_{r.status_code}")
-        try:
-            ft = r.json()
-        except Exception:
-            ft = None
-        if not isinstance(ft, dict):
-            ft = {}
-        furl = ft.get("url") or ""
-        hwdir = (ft.get("directories") or {}).get("homeworkDirId") or ""
-        if not furl or not hwdir:
-            raise ApiError(502, "mystat_unavailable", "__all__",
-                           "file_service_unconfigured")
+        async def _ftoken_get(tok: str):
+            try:
+                return await ms.request_async(
+                    "GET", f"/v1/mystat/{alias}/user/file-token",
+                    token=tok, language=language, user_id=uid)
+            except httpx.HTTPError as exc:
+                raise _mapi_unreachable(exc) from exc
+
+        async def _file_token() -> tuple[str, str, str]:
+            """file-token з тим самим ланцюжком 401 → refresh → повтор,
+            що й решта запитів (офіційний інтерсептор робить так само)."""
+            nonlocal token
+            r = await _ftoken_get(token)
+            if r.status_code == 401:
+                try:
+                    new_tok = await ms.refresh_once(token, language, user_id=uid)
+                except ms.MystatError as exc:
+                    raise ApiError(502, "mystat_unavailable", "__all__",
+                                   "mystat_temporarily_unreachable_during_refresh") from exc
+                if not new_tok:
+                    account.status = "needs_relogin"
+                    db.commit()
+                    raise ApiError(401, "account_needs_relogin", "__all__",
+                                   "refresh_failed_re_enter_credentials")
+                token = new_tok
+                ms.set_account_token(account, new_tok)
+                db.commit()
+                r = await _ftoken_get(new_tok)
+            if r.status_code == 401:
+                account.status = "needs_relogin"
+                db.commit()
+                raise ApiError(401, "account_needs_relogin", "__all__",
+                               "mystat_session_rejected_re_enter_credentials")
+            if r.status_code != 200:
+                raise ApiError(502, "mystat_unavailable", "__all__",
+                               f"file_token_status_{r.status_code}")
+            try:
+                ft = r.json()
+            except Exception:
+                ft = None
+            if not isinstance(ft, dict):
+                ft = {}
+            furl = ft.get("url") or ""
+            hwdir = (ft.get("directories") or {}).get("homeworkDirId") or ""
+            if not furl or not hwdir:
+                raise ApiError(502, "mystat_unavailable", "__all__",
+                               "file_service_unconfigured")
+            ftoken = ft.get("token") or ""
+            if not ftoken:
+                raise ApiError(502, "mystat_unavailable", "__all__",
+                               "file_token_missing")
+            return furl, hwdir, ftoken
+
         form = [("files[]", (n, d, ct or "application/octet-stream"))
                 for n, d, ct in files]
-        ftoken = ft.get("token") or ""
-        if not ftoken:
-            raise ApiError(502, "mystat_unavailable", "__all__",
-                           "file_token_missing")
         # ОКРЕМИЙ клієнт із довгим таймаутом: до 10×25 МБ через спільний
         # (15с sync_timeout) вмирало на повільних каналах
         up_timeout = httpx.Timeout(120.0, connect=15.0)
-        try:
-            async with httpx.AsyncClient(transport=ms._async_transport,
-                                         timeout=up_timeout) as fx:
-                up = await fx.post(furl, files=form,
-                                   data={"directory": hwdir},
-                                   headers={"Authorization":
-                                            f"Bearer {ftoken}",
-                                            "X-Language": language})
-        except httpx.HTTPError as exc:
-            raise _mapi_unreachable(exc) from exc
+
+        async def _upload(furl: str, hwdir: str, ftoken: str):
+            try:
+                async with httpx.AsyncClient(transport=ms._async_transport,
+                                             timeout=up_timeout) as fx:
+                    return await fx.post(furl, files=form,
+                                         data={"directory": hwdir},
+                                         headers={"Authorization":
+                                                  f"Bearer {ftoken}",
+                                                  "X-Language": language})
+            except httpx.HTTPError as exc:
+                raise _mapi_unreachable(exc) from exc
+
+        up = await _upload(*await _file_token())
+        if up.status_code == 401:
+            # fs-токен прострочився — офіційний інтерсептор бере свіжий
+            # (_getTokenForce) і повторює запит один раз
+            up = await _upload(*await _file_token())
         if up.status_code not in (200, 201):
             raise ApiError(502, "mystat_unavailable", "__all__",
                            f"file_upload_status_{up.status_code}")
         try:
-            links = [x["link"] for x in up.json()
-                     if isinstance(x, dict) and x.get("link")]
+            up_items = [x for x in up.json()
+                        if isinstance(x, dict) and x.get("link")]
         except Exception:
-            links = []
+            up_items = []
+        links = [x["link"] for x in up_items]
         if not links:
             raise ApiError(502, "mystat_unavailable", "__all__",
                            "file_upload_empty")
-        names = [n for n, _d, _ct in files]
+        names = [(up_items[i].get("client_name") if i < len(up_items) else None)
+                 or n for i, (n, _d, _ct) in enumerate(files)]
     # «Своє посилання»: замість файлу на fs-сервері itstep можна віддати
     # будь-який URL — він лягає тим самим елементом у filename/create,
     # тож MyStat відкриє його як звичайний файл розв'язку.
@@ -1352,7 +1484,16 @@ async def submit_homework(db, account: MystatAccount, homework_id: int,
         # Тільки текст (коментар) без файлів і лінка — теж валідна здача:
         # M1-посилання тоді просто не створюється, у mapi йде filename=null.
         src_url = (produced_links[0] if files else (link or "").strip())
-        if src_url:
+        if note_snapshot is not None:
+            # здача нотаткою: посилання kind="note" зі знімком нотатки
+            from app.services import note_submit
+            m1_link_row = note_submit.create_note_link(
+                account=account, homework_id=homework_id, hw_title=hw_title,
+                hw_subject=hw_subject, hw_due=hw_due, snapshot=note_snapshot)
+            public_slug_url = m1links.public_url(m1_link_row)
+            links = [public_slug_url]
+            names = [note_submit.client_filename(note_snapshot)]
+        elif src_url:
             media = None
             if files and open_in_browser:
                 media = m1links.build_media_manifest(files)
@@ -1416,6 +1557,11 @@ async def submit_homework(db, account: MystatAccount, homework_id: int,
                 _row = ldb.get(links_mod.M1Link, m1_link_row.slug)
                 if _row is not None:
                     _row.active = False
+                    if _row.kind == "note":
+                        # знімок здачі, яку MyStat не прийняв, нікому не потрібен
+                        (ldb.query(links_mod.NoteSnapshot)
+                         .filter(links_mod.NoteSnapshot.slug == _row.slug)
+                         .delete(synchronize_session=False))
                     ldb.commit()
                 ldb.close()
             except Exception:
@@ -1437,6 +1583,30 @@ async def submit_homework(db, account: MystatAccount, homework_id: int,
      .delete())
     db.commit()
 
+    # 5) M1 Provider + файли → копія в «M1 Файли» (пряме fs-посилання,
+    #    не коротке). Fail-soft: здача вже прийнята, помилка лише в лог.
+    if m1_link_row is not None and m1_link_row.kind == "file" and files:
+        try:
+            from app.services import m1_files_bridge
+            _fn, _fd, _fct = files[0]
+            _orig = (names[0] if names else "") or _fn
+            _parts: list[str] = []
+            if (_fn or "").lower().endswith(".zip"):
+                try:
+                    with zipfile.ZipFile(io.BytesIO(_fd)) as _zf:
+                        _parts = [i.filename.rsplit("/", 1)[-1]
+                                  for i in _zf.infolist() if not i.is_dir()]
+                except Exception:
+                    _parts = []
+            m1_files_bridge.add_from_link(
+                m1_link_row, name=_orig, orig_name=_orig, size=len(_fd or b""),
+                content_type=_fct or "", parts=_parts)
+        except Exception:
+            import logging
+            logging.getLogger("m1id.m1_files_bridge").warning(
+                "M1 Files: не вдалося додати здачу ДЗ %s", homework_id,
+                exc_info=True)
+
     return {"submission_id": out.get("id"),
             "status": out.get("status", 2),
             "files": produced_links,
@@ -1450,8 +1620,50 @@ async def submit_homework(db, account: MystatAccount, homework_id: int,
 # ================================================================ news / shop
 
 _CURRENCY_MAP = {"COI": "coins", "DIA": "cristals", "BEV": "beavers"}
-_ORDER_STATUS_LABEL = {1: "нове", 3: "нове", 2: "скасовано", 5: "скасовано",
-                       4: "закрито"}
+
+
+def _cur_name(code: Any) -> str:
+    """COI/DIA/BEV → наші імена; гроші (UAH тощо) — код у нижньому регістрі.
+    Раніше будь-яка невідома валюта ставала «coins» — гривні онлайн-оплати
+    виглядали як монети."""
+    c = str(code or "").strip()
+    return _CURRENCY_MAP.get(c.upper(), c.lower() or "coins")
+
+
+def _effective_prices(prices: Any) -> tuple[list[dict], list[dict]]:
+    """Ціни товару так, як їх рахує офіційний клієнт (chunk BCsLRaq02,
+    calculateTotalByCurrency): по ОДНІЙ ціні на валюту, `discount` заміняє
+    `default`. Повертає (бонусні, онлайн). Бонусні (монети/кристали/бобри)
+    списуються ВСІ РАЗОМ при оплаті бонусами (merchant Gaming): кнопка
+    блокується, якщо бракує хоч однієї валюти. Онлайн-ціна (гроші, merchant
+    IPayShop) — альтернатива «АБО» всім бонусним."""
+    eff: dict[str, dict] = {}
+    for x in prices if isinstance(prices, list) else []:
+        if not isinstance(x, dict) or x.get("price") in (None, ""):
+            continue
+        code = str(x.get("currency") or "").upper()
+        typ = x.get("type") or "default"
+        prev = eff.get(code)
+        if prev is None or typ == "discount":
+            eff[code] = {"x": x, "type": typ,
+                         "old": (prev["x"].get("price") if prev and typ == "discount"
+                                 else (prev or {}).get("old"))}
+    bonus: list[dict] = []
+    online: list[dict] = []
+    for code, e in eff.items():
+        x = e["x"]
+        item = {"price": x.get("price"), "min_price": x.get("min_price"),
+                "currency": _cur_name(code), "type": e["type"]}
+        if e["type"] == "discount" and e.get("old") is not None:
+            item["old_price"] = e["old"]
+        if x.get("until_to"):
+            item["until"] = str(x.get("until_to"))[:10]
+        (bonus if code in _CURRENCY_MAP else online).append(item)
+    return bonus, online
+# як vt у офіційному клієнті (chunk CQPvJeKN): 1 wait_approve, 3 reserved,
+# 4 received_order, 2|5 canceled
+_ORDER_STATUS_LABEL = {1: "очікує підтвердження", 3: "зарезервовано",
+                       2: "скасовано", 5: "скасовано", 4: "отримано"}
 
 
 def _first_img(v: Any) -> str | None:
@@ -1475,6 +1687,9 @@ def news_view(payloads: dict[str, Any]) -> dict:
             continue
         items.append({
             "id": x.get("id"),
+            # type=digest → PDF у полі file (офіційно — iframe ?inline=true)
+            "type": x.get("type") or None,
+            "file": x.get("file") or None,
             "title": x.get("title") or "",
             "preview": x.get("preview_text") or "",
             "image": _first_img(x.get("image")),
@@ -1504,8 +1719,16 @@ async def news_detail(db, account: MystatAccount, news_id: int) -> dict:
         # mapi повернув несподівану форму (list/рядок) — не валимо в 500
         raise ApiError(502, "mystat_unavailable", "__all__",
                        "news_detail_bad_payload")
+    # GET /news/{id} позначає новину переглянутою (офіційний клієнт тут же
+    # ставить is_viewed) — скидаємо кеш стрічки, щоб лічильник не брехав
+    (db.query(Snapshot)
+     .filter(Snapshot.account_id == account.id, Snapshot.section == "news")
+     .delete(synchronize_session=False))
+    db.commit()
     return {
         "id": d.get("id"),
+        "type": d.get("type") or None,
+        "file": d.get("file") or None,
         "title": d.get("title") or "",
         "text": d.get("text") or "",
         "preview": d.get("preview_text") or "",
@@ -1530,15 +1753,10 @@ def shop_view(payloads: dict[str, Any]) -> dict:
     for p in prods if isinstance(prods, list) else []:
         if not isinstance(p, dict) or p.get("id") is None:
             continue
-        prices = p.get("prices") if isinstance(p.get("prices"), list) else []
-        pr = prices[0] if prices else {}
-        # у товару може бути ДЕКІЛЬКА цін (монети І кристали —
-        # live: currencies ['COI','DIA']) — віддаємо всі, фронт покаже обидва
-        prices_all = [
-            {"price": x.get("price"), "min_price": x.get("min_price"),
-             "currency": _CURRENCY_MAP.get(x.get("currency"), "coins")}
-            for x in prices if isinstance(x, dict)
-        ]
+        # у товару ДЕКІЛЬКА цін (live: монети І кристали) — списуються
+        # разом; онлайн-ціна в грошах — окремо (оплата лише в MyStat)
+        prices_all, online = _effective_prices(p.get("prices"))
+        pr = prices_all[0] if prices_all else {}
         products.append({
             "id": p.get("id"),
             "title": p.get("title") or "",
@@ -1547,8 +1765,9 @@ def shop_view(payloads: dict[str, Any]) -> dict:
             "quantity": p.get("quantity"),
             "price": pr.get("price"),
             "min_price": pr.get("min_price"),
-            "currency": _CURRENCY_MAP.get(pr.get("currency"), "coins"),
+            "currency": pr.get("currency") or "coins",
             "prices": prices_all,
+            "online_prices": online,
             "properties": [
                 {"name": x.get("name") or "", "value": x.get("value") or ""}
                 for x in (p.get("properties") or [])
@@ -1575,11 +1794,11 @@ def shop_view(payloads: dict[str, Any]) -> dict:
             for x in prices if isinstance(prices, list) else []:
                 if not isinstance(x, dict):
                     continue
-                cur_x = _CURRENCY_MAP.get(x.get("currency"), "coins")
+                cur_x = _cur_name(x.get("currency"))
                 totals[cur_x] = totals.get(cur_x, 0.0) \
                     + float(x.get("price") or 0) * qty
             total += price * qty
-            cur = _CURRENCY_MAP.get(pr.get("currency"), "coins")
+            cur = _cur_name(pr.get("currency"))
             items.append({
                 "product_id": it.get("product_id"),
                 "title": it.get("title") or "",
@@ -1589,7 +1808,7 @@ def shop_view(payloads: dict[str, Any]) -> dict:
                 "currency": cur,
                 "prices": [
                     {"price": float(x.get("price") or 0),
-                     "currency": _CURRENCY_MAP.get(x.get("currency"), "coins")}
+                     "currency": _cur_name(x.get("currency"))}
                     for x in prices if isinstance(x, dict)
                 ],
             })
@@ -1600,11 +1819,12 @@ def shop_view(payloads: dict[str, Any]) -> dict:
             "status": st,
             "status_label": _ORDER_STATUS_LABEL.get(st, "?"),
             "cancelled": st in (2, 5),
-            # 4 = «закрито» — теж негарячий заказ: фронт гасить його сірим
+            # 4 = «отримано» — теж негарячий заказ: фронт гасить його сірим
             "archived": st in (2, 4, 5),
             "created_at": str(o.get("created_at") or "")[:10],
-            # довіряємо серверу: live присилав can_discard=True при status=5
-            "can_discard": bool(o.get("can_discard")),
+            # сервер шле can_discard=True навіть для 4/5 (live) — офіційний
+            # клієнт додатково вимагає статус 1 або 3 (chunk CQPvJeKN)
+            "can_discard": bool(o.get("can_discard")) and st in (1, 3),
             "items": items,
             "total": round(total, 2),
             "currency": cur,
@@ -1666,18 +1886,24 @@ async def shop_create_order(db, account: MystatAccount,
                        json_body={"products": [
                            {"product_id": product_id, "quantity": quantity}],
                            "merchant": "Gaming"})
-    if resp.status_code in (200, 201):
-        # інвалідуємо кеш замовлень і товарами (залишок міг змінитись)
-        (db.query(Snapshot)
-         .filter(Snapshot.account_id == account.id,
-                 Snapshot.section.in_(["shop_orders", "shop_products"]))
-         .delete(synchronize_session=False))
-        db.commit()
     try:
         out = resp.json()
     except Exception:
         out = {}
-    return {"status": resp.status_code, "data": out}
+    status = resp.status_code
+    # Офіційний клієнт (chunk BCsLRaq02): 2xx з полем message — це ВІДМОВА
+    # (notificationService.send(t.message,'error')), а не успіх.
+    if status in (200, 201) and isinstance(out, dict) and out.get("message"):
+        status = 422
+    if status in (200, 201):
+        # інвалідуємо кеш замовлень, товарів (залишок) і балансів (списання)
+        (db.query(Snapshot)
+         .filter(Snapshot.account_id == account.id,
+                 Snapshot.section.in_(["shop_orders", "shop_products",
+                                       "balances"]))
+         .delete(synchronize_session=False))
+        db.commit()
+    return {"status": status, "data": out}
 
 
 async def shop_discard_order(db, account: MystatAccount, uuid: str) -> dict:
@@ -1685,9 +1911,10 @@ async def shop_discard_order(db, account: MystatAccount, uuid: str) -> dict:
     resp = await _live(db, account, "PUT", "/shop/discard-order",
                        json_body={"uuid": uuid})
     if resp.status_code in (200, 201):
+        # монети повертаються → баланс теж (офіційно: getBalances())
         (db.query(Snapshot)
          .filter(Snapshot.account_id == account.id,
-                 Snapshot.section == "shop_orders")
+                 Snapshot.section.in_(["shop_orders", "balances"]))
          .delete(synchronize_session=False))
         db.commit()
     try:
@@ -1855,6 +2082,16 @@ _DAYS_UK = {
 }
 
 
+def _pos_num(v: Any) -> float | int:
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return 0
+    if n <= 0:
+        return 0
+    return int(n) if n.is_integer() else n
+
+
 def payments_view(payloads: dict) -> dict:
     """Платежі: зведення + наступний платіж + історія (нормалізована)."""
     info = payloads.get("payment_info") or {}
@@ -1874,10 +2111,16 @@ def payments_view(payloads: dict) -> dict:
         "online_link": info.get("online_link"),
         "instruction_link": info.get("instruction_link"),
         "student_cost": info.get("student_cost"),
-        # debtor_status: 0 — все ок, більше — є заборгованість
+        # Офіційний клієнт (chunk BiaafVK62): isDebtor = !!critical_debtor_status;
+        # debtor_status у бандлі не читається — лишаємо як сирe значення.
+        "is_debtor": bool(nxt.get("critical_debtor_status")),
         "debtor_status": nxt.get("debtor_status", 0),
-        "debt_amount": nxt.get("amount") or 0,
-        "next_date": nxt.get("date_start") or nxt.get("pay_date_start"),
+        # amount — РЕКОМЕНДОВАНИЙ наступний платіж (підставляється у форму
+        # оплати), а не борг; amount <= 0 → наступного платежу немає
+        "recommended_payment": _pos_num(nxt.get("amount")),
+        "debt_amount": _pos_num(nxt.get("amount")),  # застаріла назва
+        # офіційно показується лише pay_date_start (date_start не читається)
+        "next_date": nxt.get("pay_date_start") or None,
         "next_critical": nxt.get("date_critical"),
         "history": hist,
         "schedule": payloads.get("payment_schedule"),
@@ -1953,7 +2196,20 @@ async def reference_file(db, account: MystatAccount,
                          type_: int = 1) -> tuple[bytes, str, str | None]:
     """GET /contacts/get-reference-data?type=N — файл (blob) від MyStat.
 
-    Повертає (content, content_type, content_disposition)."""
+    Повертає (content, content_type, content_disposition).
+    Як офіційний клієнт (chunk CormTow_/CshFNY1l): кнопка є лише коли
+    GET /contacts/get-reference-status != false, а type завжди 1."""
+    if type_ != 1:
+        raise ApiError(422, "validation_error", "type", "only_type_1_supported")
+    st = await _live(db, account, "GET", "/contacts/get-reference-status")
+    if st.status_code == 200:
+        try:
+            ok_ = st.json()
+        except Exception:
+            ok_ = True
+        if ok_ is False:
+            raise ApiError(409, "reference_unavailable", "__all__",
+                           "reference_not_available_for_student")
     resp = await _live(db, account, "GET",
                        f"/contacts/get-reference-data?type={type_}")
     if resp.status_code != 200:
@@ -1996,7 +2252,18 @@ async def club_buy(db, account: MystatAccount,
                    club_id: int, abonement_id: int) -> dict:
     """POST /club/buy-abonement {abonement_id, entity_id} — тіло з бандла.
 
-    Успіх → снек payment_successful; інвалідуємо клубні кеші."""
+    Успіх → снек payment_successful; інвалідуємо клубні кеші.
+    Як офіційний selectPackage (chunk P6iVqqlp): клуб, що вже є серед
+    активних абонементів (/club/abonements, e.club.id), купити не можна."""
+    active = await get_payloads(db, account, ["club_abonements"], force=True)
+    raw = active.get("club_abonements")
+    if isinstance(raw, dict):
+        raw = raw.get("data") or raw.get("items") or []
+    for a in raw if isinstance(raw, list) else []:
+        club = a.get("club") if isinstance(a, dict) else None
+        if isinstance(club, dict) and str(club.get("id")) == str(club_id):
+            raise ApiError(409, "club_already_active", "__all__",
+                           "club_abonement_already_active")
     resp = await _live(db, account, "POST", "/club/buy-abonement",
                        json_body={"abonement_id": abonement_id,
                                   "entity_id": club_id})
@@ -2017,52 +2284,74 @@ async def club_buy(db, account: MystatAccount,
 # ================================================== нагороди / прогрес
 
 
+def _beavers_balance(raw: Any) -> int:
+    """Точна копія Zt офіційного клієнта: число; верхнє all; beavers —
+    число або {all, value} (all=0 — валідне значення, не фолбек); balance."""
+    def _num(v: Any) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    if _num(raw):
+        return int(raw)
+    if not isinstance(raw, dict):
+        return 0
+    if _num(raw.get("all")):
+        return int(raw["all"])
+    b = raw.get("beavers")
+    if _num(b):
+        return int(b)
+    if isinstance(b, dict):
+        if _num(b.get("all")):
+            return int(b["all"])
+        if _num(b.get("value")):
+            return int(b["value"])
+    return int(raw["balance"]) if _num(raw.get("balance")) else 0
+
+
 def awards_view(payloads: dict[str, Any]) -> dict:
     """custom-awards/items + custom-awards/balance → наша форма.
 
     items — ОБ'ЄКТ по категоріях {body:[…], mouth:[…], …}; елемент:
     {id, img, prices:[{value, currency:"BEV"}], purchased, equipped, default}.
     balance — {"beavers":<int>} (парсер терпить {beavers:{value|all}} і {balance})."""
-    raw_bal = payloads.get("awards_balance")
-    beavers = 0
-    if isinstance(raw_bal, dict):
-        b = raw_bal.get("beavers")
-        if isinstance(b, dict):  # {beavers:{value, temp_value, all}}
-            b = b.get("all") or b.get("value") or 0
-            b = 0 if isinstance(b, dict) else b
-        if isinstance(b, (int, float)):
-            beavers = int(b)
-        elif "balance" in raw_bal:  # альтернативна форма
-            try:
-                beavers = int(raw_bal["balance"])
-            except (TypeError, ValueError):
-                beavers = 0
+    beavers = _beavers_balance(payloads.get("awards_balance"))
 
+    # як Jt офіційного клієнта (chunk DhYPwTCb): об'єкт {code:[...]} АБО
+    # масив [{code, variants}]; категорія color не показується; body і
+    # background — першими
     raw_items = payloads.get("awards_items")
-    categories: list[dict] = []
+    groups: list[tuple[str, list]] = []
     if isinstance(raw_items, dict):
-        for code, arr in raw_items.items():
-            if not isinstance(arr, list):
+        groups = [(str(k), v) for k, v in raw_items.items() if isinstance(v, list)]
+    elif isinstance(raw_items, list):
+        groups = [(str(g.get("code")), g.get("variants") if isinstance(g.get("variants"), list) else [])
+                  for g in raw_items if isinstance(g, dict)]
+    groups = [g for g in groups if g[0] != "color"]
+    _first = ["body", "background"]
+    groups.sort(key=lambda g: _first.index(g[0]) if g[0] in _first else len(_first))
+    categories: list[dict] = []
+    for code, arr in groups:
+        items = []
+        for x in arr:
+            if not isinstance(x, dict):
                 continue
-            items = []
-            for x in arr:
-                if not isinstance(x, dict):
-                    continue
-                prices = [p for p in (x.get("prices") or [])
-                          if isinstance(p, dict)]
-                price = prices[0].get("value") if prices else 0
-                currency = (prices[0].get("currency") or "BEV") if prices \
-                    else "BEV"
-                items.append({
-                    "id": x.get("id"),
-                    "img": x.get("img") or "",
-                    "price": price if isinstance(price, int) else 0,
-                    "currency": currency,
-                    "purchased": bool(x.get("purchased")),
-                    "equipped": bool(x.get("equipped")),
-                    "free": not prices,
-                })
-            categories.append({"key": str(code), "items": items})
+            prices = [p for p in (x.get("prices") or [])
+                      if isinstance(p, dict)]
+            price = prices[0].get("value") if prices else 0
+            try:
+                price = int(float(price or 0))
+            except (TypeError, ValueError):
+                price = 0
+            currency = ((prices[0].get("currency") or "BEV") if prices
+                        else "BEV")
+            items.append({
+                "id": x.get("id"),
+                "img": x.get("img") or "",
+                "price": price,
+                "currency": currency,
+                "purchased": bool(x.get("purchased")),
+                "equipped": bool(x.get("equipped")),
+                "free": not prices,
+            })
+        categories.append({"key": code, "items": items})
     return {"beavers": beavers, "categories": categories}
 
 

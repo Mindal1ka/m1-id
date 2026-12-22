@@ -3,8 +3,10 @@
 	import { flip } from 'svelte/animate';
 	import { cubicOut } from 'svelte/easing';
 	import { springIn, blurFade, shake, pop, pressable, motionOK } from '$lib/motion';
-	import { Coins, FileText, FileUp, Paperclip, Send, X, Check, Settings2, FileArchive, Link2, Code2, Play, Palette, Cloud, Globe } from '@lucide/svelte';
-	import { api, type HwItem } from '$lib/api/client';
+	import { untrack } from 'svelte';
+	import { Coins, FileText, FileUp, Paperclip, Send, X, Check, Settings2, FileArchive, Link2, Code2, Play, Palette, Cloud, Globe, NotebookPen, AlertTriangle, Eye } from '@lucide/svelte';
+	import { api, type HwItem, type NoteSubmitPreview } from '$lib/api/client';
+	import NotePickList from './notes/NotePickList.svelte';
 	import { friendlyError } from '$lib/errors';
 	import { fx } from '$lib/fx.svelte';
 	import { safeUrl } from '$lib/sanitize';
@@ -15,6 +17,7 @@
 		hw = null,
 		account,
 		mode = 'submit',
+		initialNoteId = null,
 		onclose,
 		onsubmitted
 	}: {
@@ -22,11 +25,24 @@
 		hw: HwItem | null;
 		account: number;
 		mode?: 'submit' | 'resubmit';
+		/** відкрити одразу з джерелом «Нотатка» (дія «Здати як ДЗ» у нотатках) */
+		initialNoteId?: number | null;
 		onclose?: () => void;
 		onsubmitted?: () => void;
 	} = $props();
 
 	const MAX_FILE = 25 * 1024 * 1024;
+
+	// есе (is_autotest = 2): як в оригінальному MyStat — лише текст, без
+	// файлів/посилань (зона завантаження прихована, перездачі немає).
+	// Ліміту довжини відповіді в MyStat немає (answerText без валідаторів,
+	// textarea без maxlength) — у нас теж; стелю ставить лише бекенд (~1 МБ).
+	const essay = $derived(!!hw && (hw.is_essay === true || hw.kind === 'essay'));
+	// бекенд (Starlette) приймає текстове поле форми до 1 МБ у UTF-8
+	const MAX_TEXT_BYTES = 1024 * 1024 - 1024;
+	function tooLong(): boolean {
+		return new TextEncoder().encode(comment).length > MAX_TEXT_BYTES;
+	}
 
 	// ціна здачі, як у офіційному клієнті: −2 за перездачу виконаного ДЗ,
 	// −20 за здачу з дедлайном, що минув пів року тому (hw.late_penalty)
@@ -35,6 +51,8 @@
 	);
 
 	let comment = $state('');
+	const chars = $derived(comment.length);
+	const words = $derived(comment.trim() ? comment.trim().split(/\s+/u).length : 0);
 	let picked: File[] = $state([]);
 	let sending = $state(false);
 	let err = $state('');
@@ -79,8 +97,47 @@
 
 	// провайдер: M1 Provider (дефолт) або звичайний файл на fs itstep
 	let provider = $state<'itstep' | 'm1'>('m1');
-	// джерело всередині M1 Provider: своє посилання або файл на fs itstep
-	let m1Source = $state<'url' | 'file'>('file');
+	// джерело здачі: файл (fs itstep), своє посилання (лише M1 Provider)
+	// або нотатка (itstep — текстом, M1 Provider — сторінкою-знімком)
+	let source = $state<'url' | 'file' | 'note'>('file');
+	// есе: власний текст або нотатка (есе приймає лише текст)
+	let essaySource = $state<'text' | 'note'>('text');
+
+	// ---------------------------------------------------------- нотатка
+	let noteId = $state<number | null>(null);
+	let notePrev = $state<NoteSubmitPreview | null>(null);
+	let noteLoading = $state(false);
+	let noteErr = $state('');
+	let pickingNote = $state(true);
+	let showNoteText = $state(false);
+	let noteGen = 0;
+	const noteMode = $derived(essay ? essaySource === 'note' : source === 'note');
+
+	async function selectNote(id: number): Promise<void> {
+		const g = ++noteGen;
+		noteId = id;
+		pickingNote = false;
+		showNoteText = false;
+		notePrev = null;
+		noteErr = '';
+		noteLoading = true;
+		err = '';
+		try {
+			const p = await api.notePreview(id);
+			if (g === noteGen) notePrev = p;
+		} catch (e) {
+			if (g === noteGen) noteErr = friendlyError(e);
+		} finally {
+			if (g === noteGen) noteLoading = false;
+		}
+	}
+
+	function fmtSize(n: number | null | undefined): string {
+		if (!n) return '';
+		if (n < 1024) return `${n} Б`;
+		if (n < 1024 * 1024) return `${Math.round(n / 1024)} КБ`;
+		return `${(n / 1024 / 1024).toFixed(1)} МБ`;
+	}
 	let openInBrowser = $state(false);
 	let linkUrl = $state('');
 
@@ -129,10 +186,27 @@
 			compressLevel = 6;
 			// дефолт — M1 Provider (типовий кейс: фото/архів розв'язку)
 			provider = 'm1';
-			m1Source = 'file';
 			openInBrowser = false;
 			linkUrl = '';
+			const nid = initialNoteId;
+			untrack(() => {
+				noteGen++;
+				noteId = null;
+				notePrev = null;
+				noteErr = '';
+				noteLoading = false;
+				pickingNote = true;
+				showNoteText = false;
+				source = nid ? 'note' : 'file';
+				essaySource = nid ? 'note' : 'text';
+				if (nid) void selectNote(nid);
+			});
 		}
+	});
+
+	// «Своє посилання» є лише в M1 Provider
+	$effect(() => {
+		if (provider === 'itstep' && source === 'url') source = 'file';
 	});
 
 	function onKeydown(e: KeyboardEvent): void {
@@ -165,9 +239,67 @@
 		picked = picked.filter((_, idx) => idx !== i);
 	}
 
+	async function submitNote(): Promise<void> {
+		if (!hw) return;
+		if (!noteId) {
+			err = 'Оберіть нотатку';
+			return;
+		}
+		sending = true;
+		err = '';
+		try {
+			await api.submitHomework(account, hw.id, essay ? '' : comment, [], {
+				// есе — лише текстом напряму; сторінка M1 Provider для есе недоступна
+				provider: essay ? 'itstep' : provider,
+				note_id: noteId,
+				retake: mode === 'resubmit'
+			});
+			done = true;
+			fx.celebrate('hw');
+			setTimeout(() => {
+				onsubmitted?.();
+				onclose?.();
+			}, 1200);
+		} catch (ex) {
+			err = friendlyError(ex);
+		} finally {
+			sending = false;
+		}
+	}
+
 	async function submit(): Promise<void> {
 		if (!hw || sending || done) return;
-		const isLink = provider === 'm1' && m1Source === 'url';
+		if (noteMode) {
+			await submitNote();
+			return;
+		}
+		if (tooLong()) {
+			err = 'Текст задовгий: максимум близько 500 тис. символів';
+			return;
+		}
+		if (essay) {
+			if (!comment.trim()) {
+				err = 'Напишіть текст есе';
+				return;
+			}
+			sending = true;
+			err = '';
+			try {
+				await api.submitHomework(account, hw.id, comment, [], { retake: mode === 'resubmit' });
+				done = true;
+				fx.celebrate('hw');
+				setTimeout(() => {
+					onsubmitted?.();
+					onclose?.();
+				}, 1200);
+			} catch (ex) {
+				err = friendlyError(ex);
+			} finally {
+				sending = false;
+			}
+			return;
+		}
+		const isLink = provider === 'm1' && source === 'url';
 		if (isLink) {
 			if (!linkInfo) {
 				err = linkUrl.trim()
@@ -180,7 +312,8 @@
 			try {
 				await api.submitHomework(account, hw.id, comment, [], {
 					link: linkInfo.url,
-					provider: 'm1'
+					provider: 'm1',
+					retake: mode === 'resubmit'
 				});
 				done = true;
 				fx.celebrate('hw');
@@ -208,7 +341,8 @@
 				compress_level: compressLevel,
 				rename,
 				provider,
-				open_in_browser: provider === 'm1' && openInBrowser
+				open_in_browser: provider === 'm1' && openInBrowser,
+				retake: mode === 'resubmit'
 			});
 			done = true;
 			fx.celebrate('hw');
@@ -225,6 +359,59 @@
 </script>
 
 <svelte:window onkeydown={onKeydown} />
+
+{#snippet notePanel(asText: boolean)}
+	<div class="note-box" in:blurFade={{ duration: 280, amount: 5, y: 8 }}>
+		{#if pickingNote || !noteId}
+			<NotePickList selected={noteId} onpick={(n) => void selectNote(n.id)} />
+		{:else}
+			<div class="note-card" in:springIn={{ start: 0.95, duration: 380, y: 6 }}>
+				<span class="lc-ico"><NotebookPen size={18} /></span>
+				<span class="lc-body">
+					<b>{notePrev?.title || (noteLoading ? 'Нотатка' : 'Без назви')}</b>
+					<small>
+						{#if noteLoading}
+							Готуємо нотатку…
+						{:else if notePrev}
+							{asText ? 'Текстом напряму в MyStat' : 'Сторінкою M1 Provider'}{notePrev.attachments.length
+								? ` · файлів: ${notePrev.attachments.length}`
+								: ''}{notePrev.size ? ` · ${fmtSize(notePrev.size)}` : ''}
+						{/if}
+					</small>
+				</span>
+				<button type="button" class="nc-change" onclick={() => (pickingNote = true)}>Змінити</button>
+			</div>
+			{#if noteErr}
+				<p class="f-err">⚠ {noteErr}</p>
+			{/if}
+			{#if notePrev}
+				{#if notePrev.dropped > 0}
+					<p class="n-warn"><AlertTriangle size={14} />
+						<span>Посилань на чужі або видалені файли: {notePrev.dropped} — їх буде прибрано.</span></p>
+				{/if}
+				{#if asText}
+					{#if notePrev.attachments.length}
+						<p class="n-warn"><AlertTriangle size={14} />
+							<span>Файли з нотатки не завантажуються повторно — викладач отримає їх
+								посиланнями в кінці тексту ({notePrev.attachments.length}).</span></p>
+					{/if}
+					<button class="params-toggle" type="button" use:pressable={{ scale: 0.98 }}
+						onclick={() => (showNoteText = !showNoteText)} aria-expanded={showNoteText}>
+						<Eye size={14} /> <span>Текст, який отримає викладач</span>
+					</button>
+					{#if showNoteText}
+						<pre class="note-text" transition:slide={{ duration: 260, easing: cubicOut }}>{notePrev.text}</pre>
+					{/if}
+				{:else}
+					<p class="p-hint">Викладач відкриє посилання й побачить оформлену нотатку{notePrev.attachments.length
+						? ' з файлами'
+						: ''}. Це знімок на момент здачі: пізніші правки він побачить лише після
+						«Змінити здачу → Оновити з нотатки».</p>
+				{/if}
+			{/if}
+		{/if}
+	</div>
+{/snippet}
 
 {#if open && hw}
 	<div class="ov" transition:fade={{ duration: 140 }}
@@ -268,6 +455,29 @@
 				<b class="ok-t">Роботу здано!</b>
 				<span class="text-dim small ok-s">Статус: на перевірці</span>
 			</div>
+		{:else if essay}
+			<div class="mode-tabs src-tabs" role="tablist">
+				<button class:active={essaySource === 'text'} role="tab"
+					aria-selected={essaySource === 'text'}
+					onclick={() => (essaySource = 'text')}>
+					<FileText size={13} /> Текст
+				</button>
+				<button class:active={essaySource === 'note'} role="tab"
+					aria-selected={essaySource === 'note'}
+					onclick={() => (essaySource = 'note')}>
+					<NotebookPen size={13} /> З нотатки
+				</button>
+			</div>
+			{#if essaySource === 'note'}
+				<p class="p-hint essay-hint">Есе здається лише текстом: нотатку буде надіслано напряму в MyStat
+					чистим текстом (сторінка M1 Provider для есе недоступна).</p>
+				{@render notePanel(true)}
+			{:else}
+				<p class="p-hint essay-hint">Есе здається лише текстом — файли й посилання не приймаються.</p>
+				<textarea class="essay-ta" bind:value={comment} rows="12"
+					placeholder="Текст есе"></textarea>
+				<div class="ta-count text-faint small">{words} сл. · {chars} симв.</div>
+			{/if}
 		{:else}
 			<div class="mode-tabs" role="tablist">
 				<button class:active={provider === 'itstep'} role="tab"
@@ -282,22 +492,29 @@
 				</button>
 			</div>
 
-			{#if provider === 'm1'}
-				<div class="mode-tabs src-tabs" role="tablist">
-					<button class:active={m1Source === 'file'} role="tab"
-						aria-selected={m1Source === 'file'}
-						onclick={() => (m1Source = 'file')}>
-						<FileUp size={13} /> Файл
-					</button>
-					<button class:active={m1Source === 'url'} role="tab"
-						aria-selected={m1Source === 'url'}
-						onclick={() => (m1Source = 'url')}>
+			<div class="mode-tabs src-tabs" role="tablist">
+				<button class:active={source === 'file'} role="tab"
+					aria-selected={source === 'file'}
+					onclick={() => (source = 'file')}>
+					<FileUp size={13} /> Файл
+				</button>
+				{#if provider === 'm1'}
+					<button class:active={source === 'url'} role="tab"
+						aria-selected={source === 'url'}
+						onclick={() => (source = 'url')}>
 						<Link2 size={13} /> Своє посилання
 					</button>
-				</div>
-			{/if}
+				{/if}
+				<button class:active={source === 'note'} role="tab"
+					aria-selected={source === 'note'}
+					onclick={() => (source = 'note')}>
+					<NotebookPen size={13} /> Нотатка
+				</button>
+			</div>
 
-			{#if provider === 'm1' && m1Source === 'url'}
+			{#if source === 'note'}
+				{@render notePanel(provider === 'itstep')}
+			{:else if provider === 'm1' && source === 'url'}
 				<div class="link-box" in:blurFade={{ duration: 280, amount: 5, y: 8 }}>
 					<div class="link-input">
 						<Link2 size={15} />
@@ -412,7 +629,7 @@
 			{/if}
 			{/if}
 
-			{#if provider === 'm1' && m1Source === 'file'}
+			{#if provider === 'm1' && source === 'file'}
 				<label class="p-check">
 					<input type="checkbox" bind:checked={openInBrowser}
 						disabled={!allSupported} />
@@ -420,21 +637,30 @@
 				</label>
 			{/if}
 
-			<textarea bind:value={comment} rows="3" maxlength="2000"
-				placeholder="Коментар до рішення (необов'язково)"></textarea>
+			<textarea class="auto-ta" bind:value={comment} rows="3"
+				placeholder={source === 'note'
+					? provider === 'itstep'
+						? 'Коментар перед текстом нотатки (необов’язково)'
+						: 'Коментар до нотатки (необов’язково)'
+					: 'Коментар до рішення (необов’язково)'}></textarea>
+			{#if chars > 300}
+				<div class="ta-count text-faint small">{chars} симв.</div>
+			{/if}
+		{/if}
 
+		{#if !done}
 			{#if err}
 				<p class="f-err" bind:this={errEl} transition:fade={{ duration: 160 }}>⚠ {err}</p>
 			{/if}
 
 			<button class="btn send" class:sending bind:this={sendBtn} use:pressable={{ scale: 0.97 }}
-				disabled={sending} onclick={submit}>
+				disabled={sending || (noteMode && (!noteId || noteLoading || !!noteErr))} onclick={submit}>
 				{#key sending}
 					<span class="send-in" in:blurFade={{ duration: 240, amount: 4, y: 6 }}>
 						{#if sending}
 							<span class="mini-spin"></span> Надсилаємо…
 						{:else}
-							<Send size={16} /> {mode === 'resubmit' ? 'Перездати' : provider === 'm1' && m1Source === 'url' ? 'Надіслати посилання' : 'Здати'}{#if cost > 0}<span class="send-cost">−{cost} <Coins size={13} /></span>{/if}
+							<Send size={16} /> {mode === 'resubmit' ? 'Перездати' : noteMode ? 'Здати нотатку' : provider === 'm1' && source === 'url' ? 'Надіслати посилання' : 'Здати'}{#if cost > 0}<span class="send-cost">−{cost} <Coins size={13} /></span>{/if}
 						{/if}
 					</span>
 				{/key}
@@ -629,6 +855,29 @@
 		font-size: 13.5px;
 	}
 
+	/* поле росте за текстом (як cdkTextareaAutosize в оригіналі), далі — скрол */
+	.auto-ta,
+	.essay-ta {
+		field-sizing: content;
+		max-height: 50vh;
+	}
+
+	.essay-ta {
+		min-height: 220px;
+		font-size: 14.5px;
+		line-height: 1.55;
+	}
+
+	.ta-count {
+		margin-top: -4px;
+		text-align: right;
+		font-variant-numeric: tabular-nums;
+	}
+
+	.essay-hint {
+		margin: 0;
+	}
+
 	textarea:focus {
 		outline: none;
 		border-color: var(--accent);
@@ -761,6 +1010,77 @@
 	.src-tabs button {
 		padding: 7px 10px;
 		font-size: 12px;
+	}
+
+	.note-box {
+		display: flex;
+		flex-direction: column;
+		gap: 8px;
+	}
+
+	.note-card {
+		display: flex;
+		align-items: center;
+		gap: 10px;
+		padding: 10px 12px;
+		border: 1px solid var(--accent);
+		border-radius: var(--radius-md);
+		background: rgba(108, 124, 255, 0.06);
+	}
+
+	.note-card .lc-body {
+		flex: 1;
+	}
+
+	.nc-change {
+		flex-shrink: 0;
+		padding: 6px 10px;
+		border: 1px solid var(--glass-border);
+		border-radius: var(--radius-sm);
+		background: transparent;
+		color: var(--text-dim);
+		font: inherit;
+		font-size: 12px;
+		cursor: pointer;
+	}
+
+	.nc-change:hover {
+		color: var(--accent);
+		border-color: var(--accent);
+	}
+
+	.n-warn {
+		display: flex;
+		align-items: flex-start;
+		gap: 7px;
+		margin: 0;
+		padding: 8px 10px;
+		border-radius: var(--radius-sm);
+		background: rgba(255, 180, 84, 0.1);
+		color: var(--amber, #ffb454);
+		font-size: 12px;
+		line-height: 1.45;
+	}
+
+	.n-warn :global(svg) {
+		flex-shrink: 0;
+		margin-top: 1px;
+	}
+
+	.note-text {
+		margin: 0;
+		max-height: 34vh;
+		overflow: auto;
+		padding: 10px 12px;
+		border: 1px solid var(--glass-border);
+		border-radius: var(--radius-md);
+		background: var(--surface-2);
+		color: var(--text-dim);
+		font: inherit;
+		font-size: 12.5px;
+		line-height: 1.5;
+		white-space: pre-wrap;
+		word-break: break-word;
 	}
 
 	.link-box {

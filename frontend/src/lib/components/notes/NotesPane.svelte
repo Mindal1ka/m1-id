@@ -19,13 +19,16 @@
 		Plus,
 		Quote,
 		Search,
+		Send,
 		Strikethrough,
 		Trash2,
 		Type
 	} from '@lucide/svelte';
 	import { flip } from 'svelte/animate';
 	import { blurFade, pop, pressable, springIn, stagger } from '$lib/motion';
-	import { api, type NoteItem } from '$lib/api/client';
+	import { api, type HwItem, type NoteItem } from '$lib/api/client';
+	import LazyComponent from '$lib/components/app/LazyComponent.svelte';
+	import NoteHomeworkPicker from './NoteHomeworkPicker.svelte';
 	import { friendlyError } from '$lib/errors';
 	import FilePicker from './FilePicker.svelte';
 	import FilePreview from './FilePreview.svelte';
@@ -76,6 +79,12 @@
 	let preview = $state<{ url: string; name: string } | null>(null);
 	let dragging = $state(false);
 	let caret = 0;
+
+	// «Здати як ДЗ»: вибір домашки → модалка здачі з цією нотаткою
+	let hwPickOpen = $state(false);
+	let hwSubmitOpen = $state(false);
+	let hwSubmitHw = $state<HwItem | null>(null);
+	let hwNote = $state<{ id: number; title: string } | null>(null);
 
 	let dirty = false;
 	let saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -234,6 +243,21 @@
 				err = friendlyError(e);
 			}
 		}
+	}
+
+	/** «Здати як ДЗ»: спершу зберегти нотатку (здається збережена версія). */
+	async function submitAsHomework(): Promise<void> {
+		if (!draft) return;
+		await save();
+		if (!draft || draft.id === null) {
+			err = draft && !draft.title.trim() && !draft.body.trim()
+				? 'Нотатка порожня — нема чого здавати.'
+				: 'Не вдалося зберегти нотатку. Спробуйте ще раз.';
+			return;
+		}
+		if (status === 'error') return;
+		hwNote = { id: draft.id, title: draft.title };
+		hwPickOpen = true;
 	}
 
 	async function setMode(m: Mode): Promise<void> {
@@ -495,6 +519,16 @@
 					{/key}
 				</span>
 				<button
+					class="hwbtn"
+					use:pressable={{ scale: 0.96 }}
+					onclick={() => void submitAsHomework()}
+					disabled={draft.id === null && !draft.title.trim() && !draft.body.trim()}
+					title="Здати нотатку як домашнє завдання"
+					aria-label="Здати як ДЗ"
+				>
+					<Send size={15} /> <span>Здати як ДЗ</span>
+				</button>
+				<button
 					class="icon pinbtn"
 					class:on={draft.pinned}
 					onclick={togglePin}
@@ -606,7 +640,65 @@
 />
 <FilePreview file={preview} onclose={() => (preview = null)} />
 
+{#if hwNote}
+	<NoteHomeworkPicker
+		bind:open={hwPickOpen}
+		{account}
+		noteId={hwNote.id}
+		noteTitle={hwNote.title}
+		onsubmit={(h) => {
+			hwSubmitHw = h;
+			hwSubmitOpen = true;
+		}}
+	/>
+{/if}
+
+<LazyComponent
+	now={hwSubmitOpen}
+	load={() => import('$lib/components/SubmitModal.svelte')}
+	props={{
+		open: hwSubmitOpen,
+		hw: hwSubmitHw,
+		account,
+		mode: 'submit',
+		initialNoteId: hwNote?.id ?? null,
+		onclose: () => (hwSubmitOpen = false),
+		onsubmitted: () => (hwSubmitOpen = false)
+	}}
+/>
+
 <style>
+	.hwbtn {
+		display: inline-flex;
+		align-items: center;
+		gap: 6px;
+		flex-shrink: 0;
+		padding: 7px 11px;
+		border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+		border-radius: var(--radius-sm, 10px);
+		background: color-mix(in srgb, var(--accent) 10%, transparent);
+		color: var(--accent);
+		font: inherit;
+		font-size: 12.5px;
+		font-weight: 600;
+		white-space: nowrap;
+		cursor: pointer;
+		transition: background 0.15s ease, border-color 0.15s ease;
+	}
+	.hwbtn:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--accent) 18%, transparent);
+		border-color: var(--accent);
+	}
+	.hwbtn:disabled {
+		opacity: 0.45;
+		cursor: not-allowed;
+	}
+	@media (max-width: 560px) {
+		.hwbtn span {
+			display: none;
+		}
+	}
+
 	.split {
 		display: grid;
 		grid-template-columns: minmax(250px, 340px) 1fr;

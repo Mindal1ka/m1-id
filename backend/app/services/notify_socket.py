@@ -66,6 +66,7 @@ except Exception:  # pragma: no cover
 NOTIFY_URL = "https://notify-socket-logbook.itstep.org"
 NGROK_HEADER = {"ngrok-skip-browser-warning": "69420"}
 FASTPATH_MIN_INTERVAL = 120.0  # не частіше, ніж раз на 2 хв на акаунт
+EVAL_NOT_FOUND = 84221
 EVAL_ALREADY_USED = 84222
 EVAL_CLOSED_TODAY = 84223
 
@@ -74,6 +75,12 @@ _status: dict[int, dict] = {}
 _tasks: dict[int, asyncio.Task] = {}
 _stopping = False
 _fastpath_ts: dict[int, float] = {}
+# живе з'єднання акаунта — щоб після оцінки зняти handler на сервері
+_sio_by_acc: dict[int, object] = {}
+# конверт handler'а {id, isGlobal, roomId, expires_in} за (акаунт, урок)
+_handler_meta: dict[tuple[int, str], dict] = {}
+# останній відомий лічильник непрочитаних (fast-path лише на зростання)
+_last_unread: dict[int, int] = {}
 _pending_loop: asyncio.Task | None = None
 
 
@@ -150,12 +157,32 @@ async def _fresh_token(acc: MystatAccount) -> str:
 
 # ---------------------------------------------------------------- events
 
-def _rooms_for(acc: MystatAccount) -> list[str]:
-    """Кімнати як в офіційного клієнта: global + персональна. Групові
-    (stream/dir) - лиш для загальних розсилок; персональні події приходять
-    у <profile>_personal_<id_user_storage>. Профіль зберігаємо student
-    (продукт про студентів; parent-профіль підключимо, коли з'явиться)."""
-    return ["global", f"student_personal_{acc.id_user_storage or ''}"]
+def _rooms_for(acc: MystatAccount, db=None) -> list[str]:
+    """Кімнати як в офіційного клієнта (chunk BF0cctmI, gi.getRooms):
+    global + <profile>_personal_<user_id> + групові з /config:
+    <profile>_group_<id_tgroups>, _stream_<id_streams>, _dir_<id_dir>.
+    Оцінювання може прийти й у груповій кімнаті (roomId у конверті).
+    Профіль — student (батьківські акаунти не підтримуються)."""
+    prof = "student"
+    rooms = ["global", f"{prof}_personal_{acc.id_user_storage or ''}"]
+    if db is None:
+        return rooms
+    try:
+        import json as _json
+        from app.db.models import Snapshot
+        row = (db.query(Snapshot)
+               .filter(Snapshot.account_id == acc.id,
+                       Snapshot.section == "config").first())
+        cfg = _json.loads(row.payload) if row is not None else None
+        grp = cfg.get("group") if isinstance(cfg, dict) else None
+        if isinstance(grp, dict):
+            for key, kind in (("id_tgroups", "group"), ("id_streams", "stream"),
+                              ("id_dir", "dir")):
+                if grp.get(key) not in (None, "", 0, "0"):
+                    rooms.append(f"{prof}_{kind}_{grp[key]}")
+    except Exception as exc:  # без конфіга — лише персональні кімнати
+        _log.debug("socket rooms: config unavailable: %r", exc)
+    return rooms
 
 
 async def _on_connect(sio, account_id: int) -> None:
@@ -169,7 +196,7 @@ async def _on_connect(sio, account_id: int) -> None:
             return
         await asyncio.sleep(1.0)  # як в офіційному клієнті
         await sio.emit("join_room", {
-            "rooms": _rooms_for(acc),
+            "rooms": _rooms_for(acc, db),
             "user_id": acc.id_user_storage or "",
             "unread": True,
         })
@@ -182,12 +209,35 @@ async def _on_disconnect(account_id: int, *args) -> None:
     _log.info("socket: акаунт %d від'єднано", account_id)
 
 
+def _unread_of(payload: object) -> int | None:
+    if isinstance(payload, dict):
+        for k in ("unread", "count", "counter", "total"):
+            v = payload.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return int(v)
+    return None
+
+
 async def _on_event(account_id: int, event_name: str, *payload) -> None:
-    """Спільна точка для notify-подій: статус + fast-path refresh."""
+    """Спільна точка для notify-подій: статус + fast-path refresh.
+
+    Офіційний клієнт list/counter використовує лише для «дзвіночка»: сервер
+    шле їх у відповідь на кожен join_room. Тому перезапит mapi робимо лише
+    на нову нотифікацію / handler або коли лічильник непрочитаних ЗРІС —
+    не на кожен реконект."""
     import time as _time
 
     _st(account_id, last_event_at=utcnow().isoformat(timespec="seconds"),
         events=_status.get(account_id, {}).get("events", 0) + 1)
+    if event_name == "list":
+        return
+    if event_name == "counter":
+        n = _unread_of(payload[0] if payload else None)
+        prev = _last_unread.get(account_id)
+        if n is not None:
+            _last_unread[account_id] = n
+        if n is None or prev is None or n <= prev:
+            return
     now = _time.monotonic()
     if now - _fastpath_ts.get(account_id, 0.0) < FASTPATH_MIN_INTERVAL:
         return  # серія подій → один перезапит
@@ -220,6 +270,13 @@ async def _on_handler(account_id: int, payload: dict) -> None:
     lesson_id = str(data.get("evaluation_lesson_id") or "")
     if not lesson_id:
         return
+    # конверт — для notification_remove_(room_)handler і терміну дії
+    _handler_meta[(account_id, lesson_id)] = {
+        "id": payload.get("id"),
+        "isGlobal": bool(payload.get("isGlobal")),
+        "roomId": payload.get("roomId"),
+        "expires_in": payload.get("expires_in"),
+    }
     await _auto_eval(account_id, lesson_id,
                      str(data.get("theme") or ""),
                      str(data.get("teach_name") or ""))
@@ -262,10 +319,8 @@ async def _auto_eval(account_id: int, lesson_id: str,
         except Exception:
             db.rollback()  # паралельна подія вже записала - вона оцінить
             return
-        if _is_quiet_now(account_id):
-            _log.info("autoeval: урок %s відкладено (тихі години) - "
-                      "оцінимо зранку", lesson_id)
-            return
+        # Тихі години стосуються лише Telegram: сам POST беззвучний, а
+        # відкладений на ранок урок mapi вже не прийме (expires_in/84223).
         try:
             await _rate_pending_row(db, acc, row)
         except ms.MystatError as exc:
@@ -315,20 +370,64 @@ async def _rate_pending_row(db, acc: MystatAccount, row: AutoEvalLog) -> None:
         _log.info("autoeval: pacування - урок %s чекає %.1fс (після пачки)",
                   row.lesson_id, delay)
         await asyncio.sleep(delay)
-    alias = acc.branch_alias or "pl"
+    alias = acc.branch_alias or ""
+    if not alias:
+        raise _PermanentSkip("no_branch_alias")
+    meta = _handler_meta.get((acc.id, row.lesson_id)) or {}
+    exp = meta.get("expires_in")
+    created = row.created_at
+    if created is not None and created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    too_old = (created is not None
+               and datetime.now(timezone.utc) - created > timedelta(hours=20))
+    if too_old or (isinstance(exp, (int, float)) and exp < _time.time() * 1000):
+        # офіційний клієнт показує оцінювання лише поки expires_in >= now
+        row.status = "closed"
+        db.commit()
+        _handler_meta.pop((acc.id, row.lesson_id), None)
+        _log.info("autoeval account=%d lesson=%s → expired", acc.id, row.lesson_id)
+        return
     token = await _fresh_token(acc)
     db.commit()  # прапори/токен
-    resp = await ms.request_async(
-        "POST", f"/v1/mystat/{alias}/students/evaluate-lesson",
-        token=token, language=acc.language or "uk",
-        user_id=acc.id_user_storage or None,
-        json_body={
-            "mark_lesson": row.mark_lesson,
-            "mark_teach": row.mark_teach,
-            "comment": "",
-            "id": int(row.lesson_id) if (row.lesson_id.isascii() and row.lesson_id.isdigit())
-            else row.lesson_id,
-        })
+    body = {
+        "mark_lesson": row.mark_lesson,
+        "mark_teach": row.mark_teach,
+        "comment": "",
+        "id": int(row.lesson_id) if (row.lesson_id.isascii() and row.lesson_id.isdigit())
+        else row.lesson_id,
+    }
+
+    async def _post(tok: str):
+        return await ms.request_async(
+            "POST", f"/v1/mystat/{alias}/students/evaluate-lesson",
+            token=tok, language=acc.language or "uk",
+            user_id=acc.id_user_storage or None, json_body=body)
+
+    import httpx as _httpx
+    try:
+        resp = await _post(token)
+        if resp.status_code == 401:
+            # як інтерсептор офіційного клієнта: refresh → один повтор
+            new_tok = await ms.refresh_once(token, acc.language or "uk",
+                                            user_id=acc.id_user_storage or None)
+            if not new_tok:
+                acc.status = "needs_relogin"
+                db.commit()
+                raise _PermanentSkip("refresh_rejected")
+            ms.set_account_token(acc, new_tok)
+            db.commit()
+            resp = await _post(new_tok)
+    except _httpx.HTTPError as exc:
+        # мережа моргнула — лишаємо pending, дорахує loop черги
+        _log.warning("autoeval: мережа (%r) - урок %s лишається в черзі",
+                     exc, row.lesson_id)
+        return
+    if resp.status_code == 429 or resp.status_code >= 500 \
+            or resp.status_code == 401:
+        # транзієнтно — не «помилка назавжди»: pending, повтор через хвилину
+        _log.warning("autoeval account=%d lesson=%s → http %s, повторимо",
+                     acc.id, row.lesson_id, resp.status_code)
+        return
     code = None
     try:
         err = resp.json()
@@ -347,9 +446,16 @@ async def _rate_pending_row(db, acc: MystatAccount, row: AutoEvalLog) -> None:
         row.rated_at = utcnow()
         db.commit()
         _st(acc.id, evals_ok=_status.get(acc.id, {}).get("evals_ok", 0) + 1)
+        await _remove_handler(acc, row.lesson_id)
         await _notify_eval(acc, row)
         return
-    if code == EVAL_ALREADY_USED:
+    if code in (EVAL_ALREADY_USED, EVAL_NOT_FOUND):
+        # офіційний клієнт на цих кодах теж знімає handler
+        await _remove_handler(acc, row.lesson_id)
+    if code == EVAL_NOT_FOUND:
+        row.status = "closed"
+        row.error_code = int(code)
+    elif code == EVAL_ALREADY_USED:
         row.status = "already"  # вже оцінено - це успіх для нас
         row.rated_at = utcnow()
     elif code == EVAL_CLOSED_TODAY:
@@ -370,8 +476,31 @@ async def _rate_pending_row(db, acc: MystatAccount, row: AutoEvalLog) -> None:
                      acc.id, row.lesson_id, row.status, code, resp.status_code)
 
 
+async def _remove_handler(acc: MystatAccount, lesson_id: str) -> None:
+    """notification_remove_handler {id, user_id} (або _room_handler {id,
+    roomId} для глобальних) — як privateRemoveHandler офіційного клієнта:
+    інакше в офіційному застосунку лишається діалог «Оцініть заняття»."""
+    meta = _handler_meta.pop((acc.id, lesson_id), None)
+    sio = _sio_by_acc.get(acc.id)
+    if not meta or meta.get("id") is None or sio is None:
+        return
+    try:
+        if meta.get("isGlobal"):
+            await sio.emit("notification_remove_room_handler",
+                           {"id": meta["id"], "roomId": meta.get("roomId")})
+        else:
+            await sio.emit("notification_remove_handler",
+                           {"id": meta["id"],
+                            "user_id": acc.id_user_storage or ""})
+    except Exception as exc:
+        _log.warning("autoeval remove_handler acc=%d: %r", acc.id, exc)
+
+
 async def _notify_eval(acc: MystatAccount, row: AutoEvalLog) -> None:
-    """TG «урок оцінено автоматично» - окрема галочка в конфізі акаунта."""
+    """TG «урок оцінено автоматично» - окрема галочка в конфізі акаунта.
+    У тихі години повідомлення не шлемо (оцінка вже збережена)."""
+    if _is_quiet_now(acc.id):
+        return
     db = SessionLocal()
     try:
         cfg = (db.query(TelegramAccountConfig)
@@ -409,9 +538,6 @@ async def _process_pending_loop() -> None:
         await asyncio.sleep(60)
         try:
             # N-M9 fix: вікно тихих годин — за київським часом.
-            tk = naive_kyiv_now().time()
-            if tk >= dtime(23, 0) or tk < dtime(5, 0):
-                continue
             db = SessionLocal()
             try:
                 pending = (db.query(AutoEvalLog)
@@ -470,8 +596,8 @@ def _wire_events(sio, account_id: int) -> None:
     async def _evt_list(*_a: object) -> None:
         await _on_event(account_id, "list")
 
-    async def _evt_counter(*_a: object) -> None:
-        await _on_event(account_id, "counter")
+    async def _evt_counter(*a: object) -> None:
+        await _on_event(account_id, "counter", *a)
 
     async def _evt_handler(payload: object) -> None:
         await _on_handler(account_id,
@@ -539,9 +665,12 @@ async def _supervisor(account_id: int) -> None:
             db = SessionLocal()
             try:
                 acc = db.get(MystatAccount, account_id)
-                alias = (acc.branch_alias if acc else "") or "pl"
+                alias = (acc.branch_alias if acc else "") or ""
             finally:
                 db.close()
+            if not alias:
+                _st(account_id, connected=False, last_error="no_branch_alias")
+                return
             # AsyncClient не має kwarg `query` (це синхронний клієнт):
             # query-параметри передаються в URL (?alias=ua). socketio_path
             # без слеша - engineio склеює його з path бази сам.
@@ -556,6 +685,7 @@ async def _supervisor(account_id: int) -> None:
                 ),
                 timeout=25)
             backoff = 2.0
+            _sio_by_acc[account_id] = sio
             # живемо поки з'єднання не впаде
             while sio.connected and not _stopping:
                 await asyncio.sleep(1.0)
@@ -573,6 +703,8 @@ async def _supervisor(account_id: int) -> None:
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 300)
         finally:
+            if _sio_by_acc.get(account_id) is sio:
+                _sio_by_acc.pop(account_id, None)
             if sio is not None:
                 try:
                     await sio.disconnect()

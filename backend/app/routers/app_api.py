@@ -1,6 +1,7 @@
 """Наше агреговане API для фронтенда (M3): мало викликів — готовий формат."""
 from __future__ import annotations
 
+import asyncio
 import re
 from typing import Any
 
@@ -35,11 +36,14 @@ _MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 class _SubmitSizeLimitRoute(APIRoute):
     """Обмежує розмір тіла ЗАПИТУ здачі ДЗ до того, як Starlette зіб'є весь
     multipart на диск/в пам'ять: перевірка Content-Length + підрахунок
-    байтів, що реально надходять (chunked без Content-Length теж ріжемо)."""
+    байтів, що реально надходять (chunked без Content-Length теж ріжемо).
+    Діє на шляхи з LIMITED_SUFFIXES (здача і «Замінити роботу»)."""
+
+    LIMITED_SUFFIXES: tuple[str, ...] = ("/submit", "/replace")
 
     def get_route_handler(self):
         original = super().get_route_handler()
-        if not self.path.endswith("/submit"):
+        if not self.path.endswith(self.LIMITED_SUFFIXES):
             return original
 
         def _too_large() -> ApiError:
@@ -73,7 +77,7 @@ router = APIRouter(prefix="/api/app", tags=["M1 App"],
                    route_class=_SubmitSizeLimitRoute)
 
 DASHBOARD_SECTIONS = ["profile", "balances", "counters", "homework",
-                      "schedule_week", "stat_marks", "stat_marks_year"]
+                      "schedule_week", "stat_marks_year"]
 
 def _upstream_error(status: int, data: Any) -> ApiError:
     """4xx/5xx від mapi → чесний конверт ok:false з тим самим статусом.
@@ -192,6 +196,15 @@ async def homework_submit(
         "Тільки provider=m1 + файли: якщо всі файли підтримувані "
         "(png/jpg/webp/mp4/webm, zip з фото) — відкриття показує "
         "сторінку-галерею замість редіректу на скачування.")),
+    retake: bool = Form(default=False, description=(
+        "Явна перездача вже виконаної роботи (status 1, −2 монети, не для "
+        "есе). Без цього прапорця здача виконаного ДЗ відхиляється.")),
+    note_id: int | None = Form(default=None, description=(
+        "Здати НОТАТКУ користувача (id з /api/notes). Без файлів і link. "
+        "provider=itstep: нотатка → чистий текст в answerText (коментар — "
+        "першим абзацом), прикріплені файли — списком прямих fs-посилань у "
+        "кінці тексту; підходить і для есе. provider=m1: коротке посилання "
+        "зі ЗНІМКОМ нотатки (вчитель бачить сторінку нотатки); не для есе.")),
     __account: int | None = Query(default=None, alias="__account"),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user)) -> dict:
@@ -232,6 +245,11 @@ async def homework_submit(
         total_files_bytes += len(data)
         payload_files.append((f.filename or "file.bin", data,
                               f.content_type or "application/octet-stream"))
+    if note_id is not None:
+        return ok(await _submit_note(db, user, account, homework_id, note_id,
+                                     comment=comment, files=payload_files,
+                                     link=link, provider=provider,
+                                     retake=retake))
     result = await app_data.submit_homework(db, account, homework_id,
                                             comment, payload_files,
                                             zip_mode=zip_mode,
@@ -239,8 +257,44 @@ async def homework_submit(
                                             compress_level=compress_level,
                                             rename=rename, link=link,
                                             provider=provider,
-                                            open_in_browser=open_in_browser)
+                                            open_in_browser=open_in_browser,
+                                            retake=retake)
     return ok(result)
+
+
+async def _submit_note(db: Session, user: User, account: MystatAccount,
+                       homework_id: int, note_id: int, *, comment: str,
+                       files: list, link: str, provider: str,
+                       retake: bool) -> dict:
+    """Здача нотаткою (див. app/services/note_submit.py)."""
+    from app.services import note_submit
+
+    if files or (link or "").strip():
+        raise ApiError(422, "hw_note_exclusive", "note_id",
+                       "note_cannot_be_combined_with_files_or_link")
+    if provider not in ("itstep", "m1"):
+        raise ApiError(422, "hw_provider_invalid", "provider",
+                       "must_be_itstep_or_m1")
+    if provider == "m1":
+        # синхронні SQLite-читання + Markdown→HTML — поза event loop
+        snap = await asyncio.to_thread(note_submit.build_snapshot, user.id, note_id)
+        result = await app_data.submit_homework(
+            db, account, homework_id, comment, [], provider="m1",
+            retake=retake, note_snapshot=snap)
+        info = {"note_id": snap["note_id"], "title": snap["title"],
+                "attachments": len(snap["attachments"]),
+                "dropped": snap["dropped"], "mode": "m1"}
+    else:
+        prepared = await asyncio.to_thread(note_submit.prepare, user.id, note_id)
+        text = await asyncio.to_thread(note_submit.plain_text, prepared, comment)
+        result = await app_data.submit_homework(
+            db, account, homework_id, text, [], provider="itstep",
+            retake=retake)
+        info = {"note_id": prepared["note_id"], "title": prepared["title"],
+                "attachments": len(prepared["attachments"]),
+                "dropped": prepared["dropped"], "mode": "itstep"}
+    result["note"] = info
+    return result
 
 
 @router.delete("/homework/{homework_id}/submission")
@@ -252,6 +306,79 @@ async def homework_delete_submission(
     """Видалити здану роботу, поки вона «на перевірці»."""
     account = _get_account(db, user, __account)
     return ok(await app_data.delete_submission(db, account, homework_id))
+
+
+async def _read_hw_files(files: list[UploadFile]) -> list[tuple[str, bytes, str]]:
+    """UploadFile[] → [(ім'я, байти, тип)] з тими самими лімітами, що й здача:
+    ≤50 файлів, ≤25 МБ кожен, ≤60 МБ разом (читаємо не більше ліміту)."""
+    files = list(files or [])
+    if len(files) > 50:
+        raise ApiError(422, "hw_too_many_files", "files",
+                       "max_50_files_per_submission")
+    out: list[tuple[str, bytes, str]] = []
+    total = 0
+    for f in files:
+        remaining = MAX_HOMEWORK_TOTAL_BYTES - total
+        allowed = min(app_data.MAX_FILE_SIZE, max(remaining, 0))
+        data = await f.read(allowed + 1)
+        if len(data) > allowed:
+            if len(data) > app_data.MAX_FILE_SIZE:
+                raise ApiError(422, "hw_file_too_large", "files",
+                               f.filename or "file.bin")
+            raise ApiError(413, "hw_payload_too_large", "files",
+                           "total_files_size_exceeds_60mb")
+        total += len(data)
+        out.append((f.filename or "file.bin", data,
+                    f.content_type or "application/octet-stream"))
+    return out
+
+
+@router.post("/homework/{homework_id}/replace",
+             dependencies=[rate_limit_user(times=10, per_seconds=600,
+                                           name="hw-replace")])
+async def homework_replace_submission(
+    homework_id: int,
+    comment: str = Form(default=""),
+    files: list[UploadFile] = File(default=[]),
+    link: str = Form(default=""),
+    provider: str = Form(default="itstep"),
+    open_in_browser: bool = Form(default=False),
+    zip_mode: str = Form(default="auto"),
+    zip_name: str = Form(default=""),
+    compress_level: int = Form(default=6, ge=0, le=9),
+    rename: bool = Form(default=True),
+    note_id: int | None = Form(default=None, description=(
+        "Замінити роботу ТЕКСТОМ нотатки (лише provider=itstep; без файлів і "
+        "link). Для M1 Provider-здачі є POST /api/links/{slug}/note.")),
+    __account: int | None = Query(default=None, alias="__account"),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user)) -> dict:
+    """«Замінити роботу»: лише для статусу 2 (на перевірці). Одна дія —
+    видалити поточну здачу і здати новий вміст (текст/файли/посилання).
+    Вміст перевіряється ДО видалення. Якщо після видалення MyStat не
+    прийняв нову здачу → 409/502 `hw_replace_resubmit_required`: роботу
+    знято з перевірки, її треба здати ще раз."""
+    from app.services import submission_edit
+
+    account = _get_account(db, user, __account)
+    payload_files = await _read_hw_files(files)
+    if note_id is not None:
+        from app.services import note_submit
+
+        if payload_files or (link or "").strip():
+            raise ApiError(422, "hw_note_exclusive", "note_id",
+                           "note_cannot_be_combined_with_files_or_link")
+        if provider != "itstep":
+            raise ApiError(422, "hw_note_replace_m1", "provider",
+                           "use_post_api_links_slug_note_for_m1")
+        prepared = await asyncio.to_thread(note_submit.prepare, user.id, note_id)
+        comment = await asyncio.to_thread(note_submit.plain_text, prepared, comment)
+    result = await submission_edit.replace_submission(
+        db, account, homework_id, comment=comment, files=payload_files,
+        link=link, provider=provider, open_in_browser=open_in_browser,
+        zip_mode=zip_mode, zip_name=zip_name, compress_level=compress_level,
+        rename=rename)
+    return ok(result)
 
 
 @router.get("/schedule")
@@ -324,12 +451,11 @@ async def marks(period: str = Query(default="year", pattern="^(month|year)$"),
                 user: User = Depends(get_current_user)) -> dict:
     """Оцінки: середні по предметах + останні оцінки."""
     account = _get_account(db, user, __account)
-    section = "stat_marks_year" if period == "year" else "stat_marks"
-    payloads = await app_data.get_payloads(db, account, [section], force=force)
-    if section not in payloads and period == "month":
-        payloads.update(await app_data.get_payloads(
-            db, account, ["stat_marks_year"], force=force))
-    return ok(app_data.marks_view(payloads))
+    # офіційний клієнт бере ПОВНИЙ список (getRates() без period) і
+    # фільтрує місяць сам — так само робимо й ми
+    payloads = await app_data.get_payloads(db, account, ["stat_marks_year"],
+                                           force=force)
+    return ok(app_data.marks_view(payloads, month_only=(period == "month")))
 
 
 @router.get("/news")
@@ -356,7 +482,7 @@ async def news_item(
 
 @router.get("/reference-data")
 async def reference_data(
-        type: int = Query(default=1),
+        type: int = Query(default=1, ge=1, le=1),
         __account: int | None = Query(default=None, alias="__account"),
         db: Session = Depends(get_db),
         user: User = Depends(get_current_user)):
@@ -364,7 +490,7 @@ async def reference_data(
     account = _get_account(db, user, __account)
     content, media, cd = await app_data.reference_file(db, account, type)
     headers = {"Content-Disposition":
-               cd or 'attachment; filename="dovidka.pdf"'}
+               cd or 'attachment; filename="reference.pdf"'}
     return Response(content=content, media_type=media, headers=headers)
 
 
@@ -412,6 +538,8 @@ async def clubs_buy(data: dict,
                     db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)) -> dict:
     """Придбати абонемент: {club_id, abonement_id} (з бандла MyStat)."""
+    if not app_data.CLUBS_ENABLED:
+        raise ApiError(404, "clubs_disabled", "__all__", "feature_disabled")
     try:
         club_id = int(data.get("club_id") or 0)
         abonement_id = int(data.get("abonement_id") or 0)

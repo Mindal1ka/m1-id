@@ -76,3 +76,12 @@
 - Живий приклад `GET /homework/list` і `GET /homework/{id}` з есе.
 - Чи є серверні обмеження на довжину `answerText`.
 - Чи показує сервер для есе інші поля (`stud_answer`, `communication_history`) — у нас текст потрапляє в `communication_history`, `stud_answer` не пишеться.
+
+## Довжина відповіді та реалізація в M1 ID (2026-11-05)
+- В оригіналі ліміту немає для жодного типу ДЗ ✅: `homeworkForm = new FormGroup({answerText: new FormControl(null)})` без валідаторів,
+  `textarea` (`cdkTextareaAutosize`, `cdkAutosizeMinRows=3`) без `maxlength`. Поле одне для всіх типів; для есе прихована лише зона файлів.
+- M1 ID: прибрано `maxlength="2000"` у `SubmitModal.svelte`; поле росте за текстом (`field-sizing: content`, до 50vh), лічильник символів.
+  Для есе — окремий режим: лише текст (без провайдера, файлів і посилань), лічильник слів/символів, порожній текст не здається.
+- Реальна стеля — бекенд: Starlette приймає поле форми до 1 МБ UTF-8 (~500 тис. символів кирилицею); фронт перевіряє це до відправки.
+- MCP `m1_homework_submit.answer_text`: maxLength 500000.
+- Мок: `tools/dev_mock_proxy.py` віддає кожне 5-те ДЗ як есе (`is_autotest = 2`).

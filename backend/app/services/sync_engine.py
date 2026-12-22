@@ -71,14 +71,16 @@ def build_plan(branch_alias: str, today_ym: str | None = None) -> list[Task]:
         Task("schedule_week",
              f"{b}/schedule/get-month?type=week&date_filter={mon}",
              "Розклад тиждень"),
-        Task("homework", f"{b}/homework/list?limit=100", "Домашка"),
-        Task("stat_marks", f"{b}/statistic/marks?period=month", "Оцінки"),
+        # як офіційний клієнт (chunk resolver Fn): limit 1000 + sort -hw.time;
+        # з limit=100 «виконані» обрізались (live totalCount 114)
+        Task("homework", f"{b}/homework/list?limit=1000&sort=-hw.time",
+             "Домашка"),
+        # statistic/marks?period=month офіційний клієнт не шле — місяць
+        # будуємо фільтром із повної історії (stat_marks_year)
         # без period mapi віддає ПОВНУ історію оцінок (груз ~94 КБ, перевірено
         # live) — інакше чіпи обрізаються поточним навчальним роком (з 2025-09)
         Task("stat_marks_year", f"{b}/statistic/marks",
              "Оцінки (вся історія)"),
-        Task("stat_attendance", f"{b}/statistic/attendance?period=month",
-             "Відвідування"),
         Task("shop_products", f"{b}/shop/products?page=1&per_page=100",
              "Магазин: товари"),
         Task("shop_orders", f"{b}/shop/orders", "Магазин: замовлення"),
@@ -87,8 +89,11 @@ def build_plan(branch_alias: str, today_ym: str | None = None) -> list[Task]:
              "Лідерборд: позиція"),
         Task("leader_table", f"{b}/progress/leader-table",
              "Лідерборд: таблиця"),
-        Task("stat_progress", f"{b}/statistic/progress?period=month", "Прогрес"),
-        Task("news", f"{b}/news?per_page=15", "Новини"),
+        # офіційний дашборд: getProgress({period:'year'}) — помісячні точки;
+        # period=month дає ДЕННІ точки за 30 днів (chunk rbbdujhK2)
+        Task("stat_progress", f"{b}/statistic/progress?period=year", "Прогрес"),
+        # офіційний getNews() — без параметрів
+        Task("news", f"{b}/news", "Новини"),
         Task("awards_items", f"{b}/custom-awards/items", "Нагороди: предмети"),
         Task("awards_balance", f"{b}/custom-awards/balance", "Нагороди: баланс"),
         # M5: платежі / клуби / контакти
@@ -295,21 +300,27 @@ async def _run_sync_once(account_id: int) -> None:
                 _update(account_id, steps=deepcopy(steps),
                         current=task.label)
                 try:
-                    resp = await fetch(task, token_holder["token"])
+                    used = token_holder["token"]
+                    resp = await fetch(task, used)
 
                     if resp.status_code == 401:
-                        # 401 → один спільний refresh → повтор (рішення №1)
+                        # 401 → один спільний refresh → повтор (рішення №1).
+                        # Якщо інша секція вже оновила токен, поки ми чекали
+                        # відповіді, — просто повторюємо зі свіжим; refresh
+                        # робимо лише для ТОГО токена, з яким пішов запит
+                        # (інакше зайві ротації вже нового токена).
                         async with refresh_lock:
-                            new_token = await ms.refresh_once(
-                                token_holder["token"], language,
-                                user_id=account.id_user_storage or None)
-                            if new_token is None:
-                                account.status = "needs_relogin"
+                            if token_holder["token"] == used:
+                                new_token = await ms.refresh_once(
+                                    used, language,
+                                    user_id=account.id_user_storage or None)
+                                if new_token is None:
+                                    account.status = "needs_relogin"
+                                    db.commit()
+                                    raise RuntimeError("token_needs_relogin")
+                                ms.set_account_token(account, new_token)
                                 db.commit()
-                                raise RuntimeError("token_needs_relogin")
-                            ms.set_account_token(account, new_token)
-                            db.commit()
-                            token_holder["token"] = new_token
+                                token_holder["token"] = new_token
                         resp = await fetch(task, token_holder["token"])
                     resp.raise_for_status()
 

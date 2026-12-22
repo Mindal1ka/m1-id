@@ -69,16 +69,16 @@
 	<p class="empty">Завантажую…</p>
 {:else}
 	<div class="pay-top" in:blurFade={{ duration: 320, amount: 6 }}>
-		<div class="pay-status glass-tile" class:bad={data.debtor_status > 0}
+		<div class="pay-status glass-tile" class:bad={!!data.is_debtor}
 			in:springIn={{ duration: 480, start: 0.94, y: 10 }}>
 			<div class="ps-ico"><CreditCard size={20} strokeWidth={2} /></div>
 			<div>
 				<div class="ps-label">
-					{data.debtor_status > 0 ? 'Є заборгованість' : 'Заборгованості немає'}
+					{data.is_debtor ? 'Є заборгованість' : (data.recommended_payment ?? 0) > 0 ? 'Наступний платіж' : 'Заборгованості немає'}
 				</div>
 				<div class="ps-value">
-					{#if data.debt_amount > 0}
-						<AnimatedNumber value={data.debt_amount} format={(n) => money.format(n)} />
+					{#if (data.recommended_payment ?? data.debt_amount) > 0}
+						<AnimatedNumber value={data.recommended_payment ?? data.debt_amount} format={(n) => money.format(n)} />
 					{:else}
 						Все сплачено
 					{/if}

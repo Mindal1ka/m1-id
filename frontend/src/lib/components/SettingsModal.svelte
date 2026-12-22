@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { Moon, Sun, Zap, Sparkles, Palette, Wand2, Code2, MousePointer2, Star } from '@lucide/svelte';
+	import { Moon, Sun, Zap, Sparkles, Palette, Wand2, Code2, MousePointer2, Star, Plug, Bot } from '@lucide/svelte';
+	import McpModal from './McpModal.svelte';
 	import { Dialog, Button, Segmented, SettingRow, Divider } from '$lib/ui';
 	import { theme, type ModeKey, type AnimKey } from '$lib/theme.svelte';
 	import { fx, FX_EVENTS } from '$lib/fx.svelte';
@@ -22,6 +23,7 @@
 		{ value: 'lite', label: 'Економно' }
 	];
 	let perf = $state<PerfMode>(getPerfMode());
+	let mcpOpen = $state(false);
 
 	const paletteItems = [
 		{ value: 'accent', label: 'В акценті' },
@@ -226,6 +228,21 @@
 
 		<Divider />
 
+		<!-- ===== ІНТЕГРАЦІЇ ===== -->
+		<section>
+			<h3><Bot size={16} /> Інтеграції</h3>
+			<div class="rows">
+				<SettingRow
+					icon={Plug}
+					title="MCP"
+					description="Підключи M1 ID до Claude, ChatGPT, Cursor та інших AI-асистентів."
+					onclick={() => (mcpOpen = true)}
+				/>
+			</div>
+		</section>
+
+		<Divider />
+
 		<!-- ===== ДЛЯ РОЗРОБНИКА ===== -->
 		<section>
 			<h3><Code2 size={16} /> Для розробника</h3>
@@ -241,6 +258,8 @@
 		</section>
 	</div>
 </Dialog>
+
+<McpModal bind:open={mcpOpen} />
 
 <style>
 	.body {

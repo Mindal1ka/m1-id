@@ -175,7 +175,7 @@ with TestClient(app) as c:
     failed_steps = [s for s in st.get("steps", []) if s["status"] == "failed"]
     check("немає провалених кроків", len(failed_steps) == 0, str(failed_steps))
     check("усі кроки done (план синку)",
-          len(st.get("steps", [])) == 24
+          len(st.get("steps", [])) == 22
           and all(s["status"] == "done" for s in st["steps"]),
           str([s['section'] for s in st['steps'] if s['status'] != 'done']))
 

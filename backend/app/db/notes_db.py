@@ -102,6 +102,21 @@ class NoteFile(NotesBase):
     )
 
 
+class NoteMeta(NotesBase):
+    """Службові ключ/значення notes.db — маркери одноразових міграцій
+    (напр. `m1links_to_files_v1`). `key` — первинний ключ, тож два воркери,
+    що стартують разом, не запишуть маркер двічі (другий отримає
+    IntegrityError і відкотить свою транзакцію)."""
+
+    __tablename__ = "notes_meta"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(String(255), default="")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
 # ------------------------------------------------------------------ engine
 
 def notes_db_path() -> Path:
@@ -119,6 +134,7 @@ def notes_db_path() -> Path:
 
 _engine = None
 _SessionLocal: sessionmaker | None = None
+_tables_ready = False
 
 
 def get_engine():
@@ -148,6 +164,17 @@ def _sessionmaker() -> sessionmaker:
         _SessionLocal = sessionmaker(
             bind=get_engine(), autoflush=False, expire_on_commit=False)
     return _SessionLocal
+
+
+def new_notes_session() -> Session:
+    """Нова сесія до notes.db поза FastAPI-залежністю (фонові задачі,
+    сервіси). Закривати — на боці викликача. Таблиці створюються один раз
+    на процес (на випадок виклику до `init_notes_db()`)."""
+    global _tables_ready
+    if not _tables_ready:
+        NotesBase.metadata.create_all(get_engine())
+        _tables_ready = True
+    return _sessionmaker()()
 
 
 def get_notes_db() -> Generator[Session, None, None]:

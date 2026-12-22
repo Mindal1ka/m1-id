@@ -99,6 +99,7 @@ with TestClient(app) as c:
     user = db.query(User).filter(User.username == USERNAME).first()
     acc = MystatAccount(user_id=user.id, user_seq=1, label="Тест",
                         status="active", id_user_storage="u2",
+                        branch_alias="pl",
                         logbook_id="14546", mystat_login="login_lb")
     db.add(acc)
     db.flush()

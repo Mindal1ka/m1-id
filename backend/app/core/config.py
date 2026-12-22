@@ -17,7 +17,7 @@ class Settings(BaseSettings):
 
     project_name: str = "M1 ID"
     version: str = "0.1.0"
-    # prod-дефолт: False. Дев-скрипти задають M1ID_DEBUG=1 (start.bat,
+    # prod-дефолт: False. Дев-скрипти задають M1ID_DEBUG=1 (start.py dev,
     # smoke-тести). Відладкові фічі (link-token) вимкнені на проді.
     debug: bool = False
 

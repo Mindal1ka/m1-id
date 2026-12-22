@@ -151,7 +151,8 @@ def _sections_for(cfg: TelegramAccountConfig, monday: date) -> dict[str, list[st
     if cfg.notify_leaderboard:
         s["leaderboard"] = ["leader_points", "leader_table"]
     if cfg.notify_shop:
-        s["shop"] = ["shop_products", "shop_orders"]
+        # замовлення детектор не читає — лише товари (зайвий запит прибрано)
+        s["shop"] = ["shop_products"]
     return s
 
 
@@ -269,7 +270,9 @@ async def _detect_deadlines(db, cfg: TelegramAccountConfig, acc: MystatAccount,
     alive: dict[str, list] = {}
     lines: dict[str, str] = {}
     for i in items:
-        due_dt = _parse_due(i.get("due"))
+        # due — показуваний дедлайн (completion_time); поріг рахуємо від
+        # deadline_at (overdue_time 00:00 = кінець дня дедлайну)
+        due_dt = _parse_due(i.get("deadline_at") or i.get("due"))
         if due_dt is None:
             continue
         key = str(int(i["id"]))
@@ -410,8 +413,11 @@ async def _detect_schedule(db, cfg: TelegramAccountConfig, acc: MystatAccount,
 
 
 def _mark_key(m: dict) -> list:
+    # type_work у ключі: класна і практична з однаковим балом в один день —
+    # дві різні оцінки (унікального id mapi не дає)
     return [str(m.get("date") or ""), m.get("mark"),
-            str(m.get("subject") or ""), str(m.get("theme") or "")]
+            str(m.get("subject") or ""), str(m.get("theme") or ""),
+            m.get("type_work")]
 
 
 async def _detect_marks(db, cfg: TelegramAccountConfig, acc: MystatAccount,
@@ -425,9 +431,22 @@ async def _detect_marks(db, cfg: TelegramAccountConfig, acc: MystatAccount,
     if st is None:
         _save_state(db, acc.id, "marks", {"items": stored})
         return
-    old = {json.dumps(x, ensure_ascii=False) for x in st.get("items") or []}
-    fresh = [m for m in top
-             if json.dumps(_mark_key(m), ensure_ascii=False) not in old][:10]
+    old_items = st.get("items") or []
+    if any(isinstance(x, list) and len(x) != 5 for x in old_items):
+        # старий формат ключа (без type_work) — тиха міграція, без «потопу»
+        _save_state(db, acc.id, "marks", {"items": stored})
+        return
+    # мультимножина: друга ОДНАКОВА оцінка теж нова (set її ковтав)
+    from collections import Counter
+    left = Counter(json.dumps(x, ensure_ascii=False) for x in old_items)
+    fresh = []
+    for m in top:
+        k = json.dumps(_mark_key(m), ensure_ascii=False)
+        if left[k] > 0:
+            left[k] -= 1
+        else:
+            fresh.append(m)
+    fresh = fresh[:10]
     if not fresh:
         return
     n = len(fresh)
@@ -447,6 +466,34 @@ _PERIOD_UK = {"month": "місяць", "semester": "семестр", "year": "р
 _SCOPE_EN = {"group": "group", "stream": "stream"}
 _PERIOD_EN = {"month": "month", "semester": "semester", "year": "year",
               "all_time": "all time"}
+
+
+def _lb_positions(view: dict) -> dict[str, dict[str, object]]:
+    """{scope:period: {id_stud: position}} — РЕАЛЬНЕ місце з рядка mapi,
+    а не індекс у склеєному списку top+nearby (вікно nearby зсувається)."""
+    out: dict[str, dict[str, object]] = {}
+    sections = view.get("sections") if isinstance(view.get("sections"), dict) else {}
+    for scope, periods in sections.items():
+        if not isinstance(periods, dict):
+            continue
+        for period, sec in periods.items():
+            if not isinstance(sec, dict):
+                continue
+            for r in (sec.get("top") or []) + (sec.get("nearby") or []):
+                if (isinstance(r, dict) and r.get("id") is not None
+                        and r.get("position") is not None):
+                    out.setdefault(f"{scope}:{period}", {}).setdefault(
+                        str(r["id"]), r["position"])
+    return out
+
+
+def _my_pos(pos_map: object, key: str, my_id: str, ids: list) -> object:
+    """Позиція з поля position; фолбек — індекс (старий стан без positions)."""
+    if isinstance(pos_map, dict) and isinstance(pos_map.get(key), dict):
+        v = pos_map[key].get(my_id)
+        if v is not None:
+            return v
+    return (ids.index(my_id) + 1) if my_id in (ids or []) else None
 
 
 def _lb_orders(view: dict) -> tuple[dict[str, list[str]], dict[str, object]]:
@@ -487,6 +534,7 @@ async def _detect_leaderboard(db, cfg: TelegramAccountConfig,
                               prefix: str) -> None:
     view = app_data.leaderboard_view(payloads)
     orders, my_pts = _lb_orders(view)
+    positions = _lb_positions(view)
     # УВАГА: рядки лідерборда в id_stud-просторі (logbook_id, напр.
     # «14546»), а не id_user_storage («8220572») - це РІЗНІ id mapi.
     # Матчимо за logbook_id, fallback - id_user_storage (сумісність).
@@ -506,9 +554,11 @@ async def _detect_leaderboard(db, cfg: TelegramAccountConfig,
     if st is None:
         # калібрувальний прогін: запам'ятали стан — наступні зміни повідомляємо
         _save_state(db, acc.id, "leaderboard",
-                    {"scopes": orders, "points": my_pts, "my_id": my_id})
+                    {"scopes": orders, "points": my_pts, "my_id": my_id,
+                     "positions": positions})
         return
     old = st.get("scopes") or {}
+    old_positions = st.get("positions")
     old_pts = st.get("points") or {}
 
     # Який зріз моніторити (Telegram → вибір користувача): lb_scope+lb_period.
@@ -539,9 +589,8 @@ async def _detect_leaderboard(db, cfg: TelegramAccountConfig,
         for k in changed:
             ids = orders.get(k) or []
             old_ids = old.get(k) if isinstance(old.get(k), list) else []
-            new_pos = (ids.index(my_id) + 1) if my_id in ids else None
-            old_pos = (old_ids.index(my_id) + 1) \
-                if my_id in (old_ids or []) else None
+            new_pos = _my_pos(positions, k, my_id, ids)
+            old_pos = _my_pos(old_positions, k, my_id, old_ids)
             if new_pos != old_pos:
                 my_changed = True
                 break
@@ -578,9 +627,8 @@ async def _detect_leaderboard(db, cfg: TelegramAccountConfig,
     if mine_only:
         ids = orders.get(primary) or []
         old_ids = old.get(primary) if isinstance(old.get(primary), list) else []
-        new_pos = (ids.index(my_id) + 1) if my_id in ids else None
-        old_pos = (old_ids.index(my_id) + 1) \
-            if my_id in (old_ids or []) else None
+        new_pos = _my_pos(positions, primary, my_id, ids)
+        old_pos = _my_pos(old_positions, primary, my_id, old_ids)
         lines.append(f"Ваша позиція: <b>{new_pos or '-'}</b>"
                      + (f" (була {old_pos})" if old_pos else ""))
     else:
@@ -599,7 +647,8 @@ async def _detect_leaderboard(db, cfg: TelegramAccountConfig,
                      f"{me.get('amount') if me.get('amount') is not None else '-'} балів")
     if await _notify(cfg.chat_id, "\n".join(lines)):
         _save_state(db, acc.id, "leaderboard",
-                    {"scopes": orders, "points": my_pts, "my_id": my_id})
+                    {"scopes": orders, "points": my_pts, "my_id": my_id,
+                     "positions": positions})
 
 
 async def _detect_shop(db, cfg: TelegramAccountConfig, acc: MystatAccount,
@@ -827,7 +876,7 @@ async def on_fresh_data(account_id: int, payloads: dict) -> None:
 def _socket_sections(monday) -> dict[str, list[str]]:
     return {
         "payloads": [
-            "homework", "stat_marks_year", "stat_marks", "balances",
+            "homework", "stat_marks_year", "balances",
             f"schedule_week@{monday.isoformat()}",
             "leader_points", "leader_table", "shop_products",
         ]

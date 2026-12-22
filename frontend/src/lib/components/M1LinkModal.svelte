@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { Check, ExternalLink, Eye, FileText, Link2, Pencil, Paperclip, Trash2, Images, AlertTriangle } from '@lucide/svelte';
+	import { Check, ExternalLink, Eye, FileText, Link2, Pencil, PenLine, Trash2, Images, AlertTriangle } from '@lucide/svelte';
+	import EditSubmissionModal from './EditSubmissionModal.svelte';
 	import { api, type M1LinkView } from '$lib/api/client';
 	import { friendlyError } from '$lib/errors';
 	import { safeUrl } from '$lib/sanitize';
@@ -114,32 +115,13 @@
 		}
 	}
 
-	let uploadPendingSlug = $state('');
-	let uploadErr = $state('');
-	let fileInput: HTMLInputElement | null = $state(null);
+	// «Змінити здачу»: файли / посилання / галерея / історія версій — окрема модалка
+	let editOpen = $state(false);
+	let editSlug = $state('');
 
-	function pickFile(l: M1LinkView): void {
-		uploadPendingSlug = l.slug;
-		uploadErr = '';
-		fileInput?.click();
-	}
-
-	async function onFilePicked(e: Event): Promise<void> {
-		const f = (e.currentTarget as HTMLInputElement).files?.[0];
-		(e.currentTarget as HTMLInputElement).value = '';
-		const slug = uploadPendingSlug;
-		uploadPendingSlug = '';
-		if (!f || !slug) return;
-		loading = true;
-		try {
-			await api.uploadLinkFile(slug, f, account);
-			await load();
-			onchanged?.();
-		} catch (ex) {
-			uploadErr = friendlyError(ex);
-		} finally {
-			loading = false;
-		}
+	function openEdit(l: M1LinkView): void {
+		editSlug = l.slug;
+		editOpen = true;
 	}
 </script>
 
@@ -195,6 +177,13 @@
 							<IconButton icon={Check} label="Зберегти адресу" variant="primary"
 								disabled={saving} onclick={() => void save()} />
 						</div>
+					{:else if l.kind === 'note'}
+						<a class="target" href={safeUrl(l.url)} target="_blank"
+							rel="noopener noreferrer" title="Сторінка нотатки, яку бачить вчитель">
+							<FileText size={14} />
+							<span>Нотатка: {l.note?.title || 'без назви'}</span>
+							<ExternalLink size={14} class="pen" />
+						</a>
 					{:else if l.kind === 'file'}
 						<a class="target" href={safeUrl(l.target_url)} target="_blank"
 							rel="noopener noreferrer" title="Файл школи — натисни, щоб відкрити">
@@ -220,9 +209,11 @@
 						<CopyButton text={l.url} variant="button" label="Копіювати" size="sm" />
 						<Button variant="secondary" size="sm" icon={ExternalLink}
 							href={safeUrl(l.url)} target="_blank" rel="noopener noreferrer">Відкрити</Button>
-						<Button variant="secondary" size="sm" icon={Paperclip}
-							title="Замінити файлом (завантажиться в fs)"
-							onclick={() => pickFile(l)}>Файл</Button>
+						{#if l.active}
+							<Button variant="secondary" size="sm" icon={PenLine}
+								title="Замінити файли чи посилання, історія версій"
+								onclick={() => openEdit(l)}>Змінити</Button>
+						{/if}
 						<span class="spacer"></span>
 						<IconButton icon={Trash2} label="Вилучити" variant="danger" size="sm"
 							onclick={() => void revoke(l.slug)} />
@@ -234,13 +225,18 @@
 		{#if err}
 			<p class="f-err" bind:this={errEl} in:blurFade={{ y: 4 }}><AlertTriangle size={16} /> {err}</p>
 		{/if}
-		{#if uploadErr}
-			<p class="f-err" in:blurFade={{ y: 4 }}><AlertTriangle size={16} /> {uploadErr}</p>
-		{/if}
-		<input type="file" hidden bind:this={fileInput}
-			onchange={(e) => void onFilePicked(e)} />
 	</div>
 </Dialog>
+
+{#if open && editSlug}
+	<EditSubmissionModal
+		bind:open={editOpen}
+		slug={editSlug}
+		{account}
+		onclose={() => (editOpen = false)}
+		onchanged={() => { void load(true); onchanged?.(); }}
+	/>
+{/if}
 
 <style>
 	.body {

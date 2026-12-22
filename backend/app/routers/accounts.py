@@ -83,6 +83,11 @@ async def _link_with_token(db: Session, user: User,
     if me.get("profile") == "relative":
         raise ApiError(403, "relative_not_supported", "login",
                        "parent_accounts_not_supported")
+    # адмін/співробітник (rolePerm містить admin.mystat.view): офіційний
+    # клієнт не ставить йому X-UserId — як студент він не працюватиме
+    if ms.has_admin_permission(me):
+        raise ApiError(403, "admin_not_supported", "login",
+                       "staff_accounts_not_supported")
 
     norm = ms.parse_me(me)
     existing = (db.query(MystatAccount)

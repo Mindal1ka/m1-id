@@ -89,8 +89,24 @@ _DENY_RE = re.compile(
     r"|custom-awards/award/"
     r"|admin/"                              # адмінські дії (login-student тощо)
     r"|user/file-token"                     # токен файлового сервера
-    r"|signal(?:/|$))",
+    r"|signal(?:/|$)"
+    # аудит 2026-11-05 (бандли): незворотні / грошові / листи — лише через
+    # наші окремі ендпоїнти з перевірками та інвалідацією кешів
+    r"|user-storage/relative"               # доступ батьків до акаунта + лист
+    r"|contract/suspend"                    # призупинення договору
+    r"|payment/link"                        # посилання на оплату
+    r"|mailing/"                            # підтвердження/розсилка e-mail
+    r"|notification/create"                 # повідомлення школі про відсутність
+    r"|shop/(?:create|discard)-order"       # → /api/app/shop/order
+    r"|club/buy-abonement"                  # → /api/app/clubs/buy
+    r"|nutrition/(?:make-order|cancellation-order|set-blocked-text)"
+    r"|custom-awards/(?:items/buy|give-award|awards)"
+    r"|contacts/get-reference-data"         # blob → /api/app/reference-data
+    r"|sender/conversation/message-delete)",
     re.IGNORECASE)
+# Читання, які безпечно пропускати навіть під забороненим префіксом
+_ALLOW_GET_RE = re.compile(
+    r"^/v1/mystat/(?:[^/]+/)?(?:survey-user-attempts/\d+$)", re.IGNORECASE)
 # Допоміжно: будь-який шлях з цими сегментами вважаємо чутливим
 _DENY_SEGMENTS = {"login", "logout", "refresh", "login-by-auth-code"}
 
@@ -99,6 +115,8 @@ def _is_denied(path: str, method: str) -> bool:
     p = "/" + path.strip("/").lower()
     # /signal: GET problems-list дозволений (довідник), POST - ні
     if p.endswith("/signal/problems-list"):
+        return False
+    if method.upper() == "GET" and _ALLOW_GET_RE.match(p):
         return False
     if _DENY_RE.match(p):
         return True
@@ -236,6 +254,7 @@ async def proxy(path: str, request: Request,
     # токен щойно оновлено. Мережеві збої (таймаут/обрив/DNS/SSL) → 502.
     resp = None
     max_attempts = 3
+    refreshed = False  # як офіційний клієнт: не більше ОДНОГО refresh на запит
     for attempt in range(1, max_attempts + 1):
         try:
             resp = await ms.request_async(
@@ -255,7 +274,7 @@ async def proxy(path: str, request: Request,
             continue
         if resp.status_code != 401:
             break
-        if attempt == max_attempts:
+        if attempt == max_attempts or refreshed:
             # токен щойно оновлено, але повторів більше не лишилось:
             # віддаємо останню відповідь як є (не крутитись вічно)
             break
@@ -275,6 +294,7 @@ async def proxy(path: str, request: Request,
             raise ApiError(401, "account_needs_relogin", "__all__",
                            "refresh_failed_re_enter_credentials")
         token = new_token
+        refreshed = True
         ms.set_account_token(account, new_token)
         db.commit()
         # B9: гарантуємо повторний запит зі свіжим токеном на наступній
@@ -296,7 +316,9 @@ async def proxy(path: str, request: Request,
         if isinstance(data, list):  # рідний формат помилок mapi [{field,message}]
             errors = data
         elif isinstance(data, dict):
-            message = str(data.get("error") or data.get("message") or data)
+            inner = data.get("data") if isinstance(data.get("data"), dict) else {}
+            message = str(inner.get("message") or data.get("error")
+                          or data.get("message") or data)
             errors = [{"field": "__all__", "message": message[:300]}]
         else:
             errors = [{"field": "__all__", "message": str(data)[:300]}]
